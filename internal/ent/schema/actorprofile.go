@@ -24,9 +24,6 @@ func (ActorProfile) Fields() []ent.Field {
 			Comment("Normalized name used to merge provider-scoped actors."),
 		field.String("name").
 			NotEmpty(),
-		field.String("name_zht").
-			Optional().
-			Nillable(),
 		field.Enum("gender").
 			Values("female", "male", "unknown").
 			Default("unknown"),
@@ -44,10 +41,20 @@ func (ActorProfile) Fields() []ent.Field {
 		field.String("skill").Optional().Nillable(),
 		field.String("debut_date").Optional().Nillable(),
 		field.String("source_url").Optional().Nillable(),
+		field.JSON("source_urls", map[string]string{}).
+			Optional().
+			Comment("Provider page URLs that supplied the profile, keyed by provider."),
 		field.Time("enriched_at").
 			Optional().
 			Nillable().
 			Comment("Set once actor providers were consulted (found or not); nil retries on the next detail view."),
+		field.String("enriched_providers").
+			Default("").
+			Comment("Comma-separated providers already consulted for this profile."),
+		field.Time("enrich_retry_at").
+			Optional().
+			Nillable().
+			Comment("Defers the profile while a provider is cooling down, so the other providers are not asked again."),
 	}
 }
 

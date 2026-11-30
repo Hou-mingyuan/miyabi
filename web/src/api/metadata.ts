@@ -7,13 +7,16 @@ const sourcesKey = ['settings', 'scraping'] as const
 
 export const sourceNames: Record<string, string> = {
   fanza: 'FANZA',
+  avwho: 'avwho',
   fc2: 'FC2 官方',
   fc2db: 'FC2 备用库',
   heyzo: 'HEYZO 官方',
   pacopacomama: 'Pacopacomama 官方',
   javdb: 'JavDB',
   javbus: 'JavBus',
+  javbooks: 'JavBooks',
   jav321: 'Jav321',
+  avmoo: 'AVMOO',
   tokyohot: 'Tokyo-Hot',
   heydouga: 'Hey動画',
   caribbeancom: 'Caribbeancom',
@@ -54,6 +57,7 @@ const actorSourcesKey = ['settings', 'actor-sources'] as const
 
 export const actorSourceNames: Record<string, string> = {
   'av-league': 'AV-LEAGUE',
+  'minnano-av': 'MINNANO-AV',
   gfriends: 'gfriends'
 }
 

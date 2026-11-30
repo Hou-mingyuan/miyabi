@@ -33,7 +33,7 @@ func TestActorSync_FindAvatarFallsBackToJavDBMedia(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	store.Client.Actor.Create().SetProvider("javdb").SetSourceID("actor-1").SetName("三上悠亜").SetNameZht("三上悠亞").
+	store.Client.Actor.Create().SetProvider("javdb").SetSourceID("actor-1").SetName("三上悠亜").
 		SetAvatar("https://c0.jdbstatic.com/avatars/actor-1.jpg").ExecX(t.Context())
 
 	svc := &actorSync{db: store.Client}
@@ -44,12 +44,156 @@ func TestActorSync_FindAvatarFallsBackToJavDBMedia(t *testing.T) {
 		}
 		return want, nil
 	})
-	got, found, err := svc.findAvatar(t.Context(), nil, media, "三上悠亞")
+	got, found, err := svc.findAvatar(t.Context(), nil, media, "三上悠亜")
 	if err != nil || !found || got.ContentType != want.ContentType || !bytes.Equal(got.Body, want.Body) {
 		t.Fatalf("findAvatar = %+v, %v", got, found)
 	}
 	if _, found, err := svc.findAvatar(t.Context(), nil, media, "未知演员"); found || err != nil {
 		t.Fatal("unknown actor produced an avatar")
+	}
+}
+
+func TestActorSync_FindAvatarSkipsEmptyAvatarRows(t *testing.T) {
+	store, err := database.Open(t.Context(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	store.Client.Actor.Create().SetProvider("javdb").SetSourceID("empty-avatar").SetName("Fixture Actor").SetAvatar("").ExecX(t.Context())
+	store.Client.Actor.Create().SetProvider("avmoo").SetSourceID("with-avatar").SetName("Fixture Actor").
+		SetAvatar("https://file.netcdn.space/avatar/fixture.jpg").ExecX(t.Context())
+
+	svc := &actorSync{db: store.Client}
+	media := mediaFetcherFunc(func(_ context.Context, rawURL string) (domain.Media, error) {
+		if rawURL != "https://file.netcdn.space/avatar/fixture.jpg" {
+			t.Errorf("fetched %q", rawURL)
+		}
+		return domain.Media{ContentType: "image/jpeg", Body: []byte("avatar")}, nil
+	})
+	got, found, err := svc.findAvatar(t.Context(), nil, media, "Fixture Actor")
+	if err != nil || !found || string(got.Body) != "avatar" {
+		t.Fatalf("findAvatar = %+v, found=%v err=%v", got, found, err)
+	}
+}
+
+func TestActorSync_FindAvatarTriesLaterActorRows(t *testing.T) {
+	store, err := database.Open(t.Context(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	store.Client.Actor.Create().SetProvider("javdb").SetSourceID("broken-avatar").SetName("Fallback Actor").
+		SetAvatar("https://broken.example/avatar.jpg").ExecX(t.Context())
+	store.Client.Actor.Create().SetProvider("avmoo").SetSourceID("working-avatar").SetName("Fallback Actor").
+		SetAvatar("https://file.netcdn.space/avatar/fallback.jpg").ExecX(t.Context())
+
+	svc := &actorSync{db: store.Client}
+	media := mediaFetcherFunc(func(_ context.Context, rawURL string) (domain.Media, error) {
+		if rawURL == "https://broken.example/avatar.jpg" {
+			return domain.Media{}, errors.New("broken avatar")
+		}
+		if rawURL != "https://file.netcdn.space/avatar/fallback.jpg" {
+			t.Errorf("fetched %q", rawURL)
+		}
+		return domain.Media{ContentType: "image/jpeg", Body: []byte("fallback")}, nil
+	})
+	got, found, err := svc.findAvatar(t.Context(), nil, media, "Fallback Actor")
+	if err != nil || !found || string(got.Body) != "fallback" {
+		t.Fatalf("findAvatar = %+v, found=%v err=%v", got, found, err)
+	}
+}
+
+type avatarResolverFunc func(context.Context, int) (domain.Media, bool, error)
+
+func (f avatarResolverFunc) Avatar(ctx context.Context, pid int) (domain.Media, bool, error) {
+	return f(ctx, pid)
+}
+
+// A known actor uses the app's own avatar chain, so Emby shows what the UI shows.
+func TestActorSync_FindAvatarUsesAppChainForKnownProfile(t *testing.T) {
+	ctx := t.Context()
+	store, err := database.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	profile := store.Client.ActorProfile.Create().SetMatchKey("yua").SetName("三上悠亜").SaveX(ctx)
+	store.Client.Actor.Create().SetProvider("fanza").SetSourceID("a1").SetName("三上悠亜").
+		SetProfileID(profile.ID).SetAvatar("https://scraped.example/a.jpg").ExecX(ctx)
+
+	svc := &actorSync{db: store.Client, avatars: avatarResolverFunc(func(_ context.Context, pid int) (domain.Media, bool, error) {
+		if pid != profile.ID {
+			t.Errorf("profile %d, want %d", pid, profile.ID)
+		}
+		return domain.Media{ContentType: "image/png", Body: []byte("profile-avatar")}, true, nil
+	})}
+	media := mediaFetcherFunc(func(context.Context, string) (domain.Media, error) {
+		t.Error("scraped avatar used instead of the app chain")
+		return domain.Media{}, nil
+	})
+	got, found, err := svc.findAvatar(ctx, nil, media, "三上悠亜")
+	if err != nil || !found || string(got.Body) != "profile-avatar" {
+		t.Fatalf("findAvatar = %+v, found=%v err=%v", got, found, err)
+	}
+}
+
+// The exported NFO carries the profile's canonical name, which a renamed
+// profile keeps even when no actor row uses it.
+func TestActorSync_FindAvatarMatchesRenamedProfile(t *testing.T) {
+	ctx := t.Context()
+	store, err := database.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	profile := store.Client.ActorProfile.Create().SetMatchKey("瀬戸環奈").SetName("瀬戸環奈").SaveX(ctx)
+	store.Client.ActorProfile.UpdateOneID(profile.ID).AddAliasIDs(
+		store.Client.ActorAlias.Create().SetAlias("Kanna Seto").SetNormalized("kannaseto").SaveX(ctx).ID,
+	).ExecX(ctx)
+	store.Client.Actor.Create().SetProvider("duga").SetSourceID("e1").SetName("Kanna Seto").
+		SetProfileID(profile.ID).ExecX(ctx)
+
+	svc := &actorSync{db: store.Client, avatars: avatarResolverFunc(func(_ context.Context, pid int) (domain.Media, bool, error) {
+		if pid != profile.ID {
+			t.Errorf("profile %d, want %d", pid, profile.ID)
+		}
+		return domain.Media{ContentType: "image/png", Body: []byte("renamed-profile-avatar")}, true, nil
+	})}
+	media := mediaFetcherFunc(func(context.Context, string) (domain.Media, error) {
+		t.Error("scraped avatar used instead of the app chain")
+		return domain.Media{}, nil
+	})
+	got, found, err := svc.findAvatar(ctx, nil, media, "瀬戸環奈")
+	if err != nil || !found || string(got.Body) != "renamed-profile-avatar" {
+		t.Fatalf("findAvatar = %+v, found=%v err=%v", got, found, err)
+	}
+}
+
+// The avatar scraped with the movie stays the last resort when the app chain
+// has nothing for the profile.
+func TestActorSync_FindAvatarFallsBackWhenProfileHasNoAvatar(t *testing.T) {
+	ctx := t.Context()
+	store, err := database.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	profile := store.Client.ActorProfile.Create().SetMatchKey("yua").SetName("三上悠亜").SaveX(ctx)
+	store.Client.Actor.Create().SetProvider("fanza").SetSourceID("a1").SetName("三上悠亜").
+		SetProfileID(profile.ID).SetAvatar("https://scraped.example/a.jpg").ExecX(ctx)
+
+	svc := &actorSync{db: store.Client, avatars: avatarResolverFunc(func(context.Context, int) (domain.Media, bool, error) {
+		return domain.Media{}, false, nil
+	})}
+	media := mediaFetcherFunc(func(_ context.Context, rawURL string) (domain.Media, error) {
+		if rawURL != "https://scraped.example/a.jpg" {
+			t.Errorf("fetched %q", rawURL)
+		}
+		return domain.Media{ContentType: "image/jpeg", Body: []byte("scraped")}, nil
+	})
+	got, found, err := svc.findAvatar(ctx, nil, media, "三上悠亜")
+	if err != nil || !found || string(got.Body) != "scraped" {
+		t.Fatalf("findAvatar = %+v, found=%v err=%v", got, found, err)
 	}
 }
 
@@ -86,7 +230,7 @@ func TestActorSync_NegativeCache(t *testing.T) {
 	}
 
 	// Now add actor to DB
-	store.Client.Actor.Create().SetProvider("javdb").SetSourceID("act-new").SetName(actorName).SetNameZht(actorName).
+	store.Client.Actor.Create().SetProvider("javdb").SetSourceID("act-new").SetName(actorName).
 		SetAvatar("https://example.com/avatar.jpg").ExecX(t.Context())
 
 	// Second lookup: hits negative cache, does not query DB or media fetcher
@@ -226,7 +370,7 @@ func TestAvatarSyncRepairsBrokenImagesAndPreservesHealthyOrUnverifiableImages(t 
 		return domain.Media{ContentType: "image/png", Body: body.Bytes()}, nil
 	})
 	cfg := Config{Enabled: true, ServerURL: server.URL, APIKey: "key"}
-	sync := newActorSync(store.Client, newEmbyClient(), func() Config { return cfg }, g, media)
+	sync := newActorSync(store.Client, newEmbyClient(), func() Config { return cfg }, g, media, nil)
 	defer sync.close()
 	count, err := sync.run(t.Context())
 	if err != nil || count != 2 || downloads != 1 || fallbacks != 1 {

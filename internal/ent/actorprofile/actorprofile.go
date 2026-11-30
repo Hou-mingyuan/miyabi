@@ -23,8 +23,6 @@ const (
 	FieldMatchKey = "match_key"
 	// FieldName holds the string denoting the name field in the database.
 	FieldName = "name"
-	// FieldNameZht holds the string denoting the name_zht field in the database.
-	FieldNameZht = "name_zht"
 	// FieldGender holds the string denoting the gender field in the database.
 	FieldGender = "gender"
 	// FieldAvatar holds the string denoting the avatar field in the database.
@@ -51,8 +49,14 @@ const (
 	FieldDebutDate = "debut_date"
 	// FieldSourceURL holds the string denoting the source_url field in the database.
 	FieldSourceURL = "source_url"
+	// FieldSourceUrls holds the string denoting the source_urls field in the database.
+	FieldSourceUrls = "source_urls"
 	// FieldEnrichedAt holds the string denoting the enriched_at field in the database.
 	FieldEnrichedAt = "enriched_at"
+	// FieldEnrichedProviders holds the string denoting the enriched_providers field in the database.
+	FieldEnrichedProviders = "enriched_providers"
+	// FieldEnrichRetryAt holds the string denoting the enrich_retry_at field in the database.
+	FieldEnrichRetryAt = "enrich_retry_at"
 	// EdgeSources holds the string denoting the sources edge name in mutations.
 	EdgeSources = "sources"
 	// EdgeAliases holds the string denoting the aliases edge name in mutations.
@@ -91,7 +95,6 @@ var Columns = []string{
 	FieldUpdatedAt,
 	FieldMatchKey,
 	FieldName,
-	FieldNameZht,
 	FieldGender,
 	FieldAvatar,
 	FieldSummary,
@@ -105,7 +108,10 @@ var Columns = []string{
 	FieldSkill,
 	FieldDebutDate,
 	FieldSourceURL,
+	FieldSourceUrls,
 	FieldEnrichedAt,
+	FieldEnrichedProviders,
+	FieldEnrichRetryAt,
 }
 
 // ValidColumn reports if the column name is valid (part of the table columns).
@@ -129,6 +135,8 @@ var (
 	MatchKeyValidator func(string) error
 	// NameValidator is a validator for the "name" field. It is called by the builders before save.
 	NameValidator func(string) error
+	// DefaultEnrichedProviders holds the default value on creation for the "enriched_providers" field.
+	DefaultEnrichedProviders string
 )
 
 // Gender defines the type for the "gender" enum field.
@@ -184,11 +192,6 @@ func ByMatchKey(opts ...sql.OrderTermOption) OrderOption {
 // ByName orders the results by the name field.
 func ByName(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldName, opts...).ToFunc()
-}
-
-// ByNameZht orders the results by the name_zht field.
-func ByNameZht(opts ...sql.OrderTermOption) OrderOption {
-	return sql.OrderByField(FieldNameZht, opts...).ToFunc()
 }
 
 // ByGender orders the results by the gender field.
@@ -259,6 +262,16 @@ func BySourceURL(opts ...sql.OrderTermOption) OrderOption {
 // ByEnrichedAt orders the results by the enriched_at field.
 func ByEnrichedAt(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldEnrichedAt, opts...).ToFunc()
+}
+
+// ByEnrichedProviders orders the results by the enriched_providers field.
+func ByEnrichedProviders(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldEnrichedProviders, opts...).ToFunc()
+}
+
+// ByEnrichRetryAt orders the results by the enrich_retry_at field.
+func ByEnrichRetryAt(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldEnrichRetryAt, opts...).ToFunc()
 }
 
 // BySourcesCount orders the results by sources count.

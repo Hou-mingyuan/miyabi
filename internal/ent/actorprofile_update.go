@@ -65,26 +65,6 @@ func (_u *ActorProfileUpdate) SetNillableName(v *string) *ActorProfileUpdate {
 	return _u
 }
 
-// SetNameZht sets the "name_zht" field.
-func (_u *ActorProfileUpdate) SetNameZht(v string) *ActorProfileUpdate {
-	_u.mutation.SetNameZht(v)
-	return _u
-}
-
-// SetNillableNameZht sets the "name_zht" field if the given value is not nil.
-func (_u *ActorProfileUpdate) SetNillableNameZht(v *string) *ActorProfileUpdate {
-	if v != nil {
-		_u.SetNameZht(*v)
-	}
-	return _u
-}
-
-// ClearNameZht clears the value of the "name_zht" field.
-func (_u *ActorProfileUpdate) ClearNameZht() *ActorProfileUpdate {
-	_u.mutation.ClearNameZht()
-	return _u
-}
-
 // SetGender sets the "gender" field.
 func (_u *ActorProfileUpdate) SetGender(v actorprofile.Gender) *ActorProfileUpdate {
 	_u.mutation.SetGender(v)
@@ -346,6 +326,18 @@ func (_u *ActorProfileUpdate) ClearSourceURL() *ActorProfileUpdate {
 	return _u
 }
 
+// SetSourceUrls sets the "source_urls" field.
+func (_u *ActorProfileUpdate) SetSourceUrls(v map[string]string) *ActorProfileUpdate {
+	_u.mutation.SetSourceUrls(v)
+	return _u
+}
+
+// ClearSourceUrls clears the value of the "source_urls" field.
+func (_u *ActorProfileUpdate) ClearSourceUrls() *ActorProfileUpdate {
+	_u.mutation.ClearSourceUrls()
+	return _u
+}
+
 // SetEnrichedAt sets the "enriched_at" field.
 func (_u *ActorProfileUpdate) SetEnrichedAt(v time.Time) *ActorProfileUpdate {
 	_u.mutation.SetEnrichedAt(v)
@@ -363,6 +355,40 @@ func (_u *ActorProfileUpdate) SetNillableEnrichedAt(v *time.Time) *ActorProfileU
 // ClearEnrichedAt clears the value of the "enriched_at" field.
 func (_u *ActorProfileUpdate) ClearEnrichedAt() *ActorProfileUpdate {
 	_u.mutation.ClearEnrichedAt()
+	return _u
+}
+
+// SetEnrichedProviders sets the "enriched_providers" field.
+func (_u *ActorProfileUpdate) SetEnrichedProviders(v string) *ActorProfileUpdate {
+	_u.mutation.SetEnrichedProviders(v)
+	return _u
+}
+
+// SetNillableEnrichedProviders sets the "enriched_providers" field if the given value is not nil.
+func (_u *ActorProfileUpdate) SetNillableEnrichedProviders(v *string) *ActorProfileUpdate {
+	if v != nil {
+		_u.SetEnrichedProviders(*v)
+	}
+	return _u
+}
+
+// SetEnrichRetryAt sets the "enrich_retry_at" field.
+func (_u *ActorProfileUpdate) SetEnrichRetryAt(v time.Time) *ActorProfileUpdate {
+	_u.mutation.SetEnrichRetryAt(v)
+	return _u
+}
+
+// SetNillableEnrichRetryAt sets the "enrich_retry_at" field if the given value is not nil.
+func (_u *ActorProfileUpdate) SetNillableEnrichRetryAt(v *time.Time) *ActorProfileUpdate {
+	if v != nil {
+		_u.SetEnrichRetryAt(*v)
+	}
+	return _u
+}
+
+// ClearEnrichRetryAt clears the value of the "enrich_retry_at" field.
+func (_u *ActorProfileUpdate) ClearEnrichRetryAt() *ActorProfileUpdate {
+	_u.mutation.ClearEnrichRetryAt()
 	return _u
 }
 
@@ -556,12 +582,6 @@ func (_u *ActorProfileUpdate) sqlSave(ctx context.Context) (_node int, err error
 	if value, ok := _u.mutation.Name(); ok {
 		_spec.SetField(actorprofile.FieldName, field.TypeString, value)
 	}
-	if value, ok := _u.mutation.NameZht(); ok {
-		_spec.SetField(actorprofile.FieldNameZht, field.TypeString, value)
-	}
-	if _u.mutation.NameZhtCleared() {
-		_spec.ClearField(actorprofile.FieldNameZht, field.TypeString)
-	}
 	if value, ok := _u.mutation.Gender(); ok {
 		_spec.SetField(actorprofile.FieldGender, field.TypeEnum, value)
 	}
@@ -640,11 +660,26 @@ func (_u *ActorProfileUpdate) sqlSave(ctx context.Context) (_node int, err error
 	if _u.mutation.SourceURLCleared() {
 		_spec.ClearField(actorprofile.FieldSourceURL, field.TypeString)
 	}
+	if value, ok := _u.mutation.SourceUrls(); ok {
+		_spec.SetField(actorprofile.FieldSourceUrls, field.TypeJSON, value)
+	}
+	if _u.mutation.SourceUrlsCleared() {
+		_spec.ClearField(actorprofile.FieldSourceUrls, field.TypeJSON)
+	}
 	if value, ok := _u.mutation.EnrichedAt(); ok {
 		_spec.SetField(actorprofile.FieldEnrichedAt, field.TypeTime, value)
 	}
 	if _u.mutation.EnrichedAtCleared() {
 		_spec.ClearField(actorprofile.FieldEnrichedAt, field.TypeTime)
+	}
+	if value, ok := _u.mutation.EnrichedProviders(); ok {
+		_spec.SetField(actorprofile.FieldEnrichedProviders, field.TypeString, value)
+	}
+	if value, ok := _u.mutation.EnrichRetryAt(); ok {
+		_spec.SetField(actorprofile.FieldEnrichRetryAt, field.TypeTime, value)
+	}
+	if _u.mutation.EnrichRetryAtCleared() {
+		_spec.ClearField(actorprofile.FieldEnrichRetryAt, field.TypeTime)
 	}
 	if _u.mutation.SourcesCleared() {
 		edge := &sqlgraph.EdgeSpec{
@@ -832,26 +867,6 @@ func (_u *ActorProfileUpdateOne) SetNillableName(v *string) *ActorProfileUpdateO
 	if v != nil {
 		_u.SetName(*v)
 	}
-	return _u
-}
-
-// SetNameZht sets the "name_zht" field.
-func (_u *ActorProfileUpdateOne) SetNameZht(v string) *ActorProfileUpdateOne {
-	_u.mutation.SetNameZht(v)
-	return _u
-}
-
-// SetNillableNameZht sets the "name_zht" field if the given value is not nil.
-func (_u *ActorProfileUpdateOne) SetNillableNameZht(v *string) *ActorProfileUpdateOne {
-	if v != nil {
-		_u.SetNameZht(*v)
-	}
-	return _u
-}
-
-// ClearNameZht clears the value of the "name_zht" field.
-func (_u *ActorProfileUpdateOne) ClearNameZht() *ActorProfileUpdateOne {
-	_u.mutation.ClearNameZht()
 	return _u
 }
 
@@ -1116,6 +1131,18 @@ func (_u *ActorProfileUpdateOne) ClearSourceURL() *ActorProfileUpdateOne {
 	return _u
 }
 
+// SetSourceUrls sets the "source_urls" field.
+func (_u *ActorProfileUpdateOne) SetSourceUrls(v map[string]string) *ActorProfileUpdateOne {
+	_u.mutation.SetSourceUrls(v)
+	return _u
+}
+
+// ClearSourceUrls clears the value of the "source_urls" field.
+func (_u *ActorProfileUpdateOne) ClearSourceUrls() *ActorProfileUpdateOne {
+	_u.mutation.ClearSourceUrls()
+	return _u
+}
+
 // SetEnrichedAt sets the "enriched_at" field.
 func (_u *ActorProfileUpdateOne) SetEnrichedAt(v time.Time) *ActorProfileUpdateOne {
 	_u.mutation.SetEnrichedAt(v)
@@ -1133,6 +1160,40 @@ func (_u *ActorProfileUpdateOne) SetNillableEnrichedAt(v *time.Time) *ActorProfi
 // ClearEnrichedAt clears the value of the "enriched_at" field.
 func (_u *ActorProfileUpdateOne) ClearEnrichedAt() *ActorProfileUpdateOne {
 	_u.mutation.ClearEnrichedAt()
+	return _u
+}
+
+// SetEnrichedProviders sets the "enriched_providers" field.
+func (_u *ActorProfileUpdateOne) SetEnrichedProviders(v string) *ActorProfileUpdateOne {
+	_u.mutation.SetEnrichedProviders(v)
+	return _u
+}
+
+// SetNillableEnrichedProviders sets the "enriched_providers" field if the given value is not nil.
+func (_u *ActorProfileUpdateOne) SetNillableEnrichedProviders(v *string) *ActorProfileUpdateOne {
+	if v != nil {
+		_u.SetEnrichedProviders(*v)
+	}
+	return _u
+}
+
+// SetEnrichRetryAt sets the "enrich_retry_at" field.
+func (_u *ActorProfileUpdateOne) SetEnrichRetryAt(v time.Time) *ActorProfileUpdateOne {
+	_u.mutation.SetEnrichRetryAt(v)
+	return _u
+}
+
+// SetNillableEnrichRetryAt sets the "enrich_retry_at" field if the given value is not nil.
+func (_u *ActorProfileUpdateOne) SetNillableEnrichRetryAt(v *time.Time) *ActorProfileUpdateOne {
+	if v != nil {
+		_u.SetEnrichRetryAt(*v)
+	}
+	return _u
+}
+
+// ClearEnrichRetryAt clears the value of the "enrich_retry_at" field.
+func (_u *ActorProfileUpdateOne) ClearEnrichRetryAt() *ActorProfileUpdateOne {
+	_u.mutation.ClearEnrichRetryAt()
 	return _u
 }
 
@@ -1356,12 +1417,6 @@ func (_u *ActorProfileUpdateOne) sqlSave(ctx context.Context) (_node *ActorProfi
 	if value, ok := _u.mutation.Name(); ok {
 		_spec.SetField(actorprofile.FieldName, field.TypeString, value)
 	}
-	if value, ok := _u.mutation.NameZht(); ok {
-		_spec.SetField(actorprofile.FieldNameZht, field.TypeString, value)
-	}
-	if _u.mutation.NameZhtCleared() {
-		_spec.ClearField(actorprofile.FieldNameZht, field.TypeString)
-	}
 	if value, ok := _u.mutation.Gender(); ok {
 		_spec.SetField(actorprofile.FieldGender, field.TypeEnum, value)
 	}
@@ -1440,11 +1495,26 @@ func (_u *ActorProfileUpdateOne) sqlSave(ctx context.Context) (_node *ActorProfi
 	if _u.mutation.SourceURLCleared() {
 		_spec.ClearField(actorprofile.FieldSourceURL, field.TypeString)
 	}
+	if value, ok := _u.mutation.SourceUrls(); ok {
+		_spec.SetField(actorprofile.FieldSourceUrls, field.TypeJSON, value)
+	}
+	if _u.mutation.SourceUrlsCleared() {
+		_spec.ClearField(actorprofile.FieldSourceUrls, field.TypeJSON)
+	}
 	if value, ok := _u.mutation.EnrichedAt(); ok {
 		_spec.SetField(actorprofile.FieldEnrichedAt, field.TypeTime, value)
 	}
 	if _u.mutation.EnrichedAtCleared() {
 		_spec.ClearField(actorprofile.FieldEnrichedAt, field.TypeTime)
+	}
+	if value, ok := _u.mutation.EnrichedProviders(); ok {
+		_spec.SetField(actorprofile.FieldEnrichedProviders, field.TypeString, value)
+	}
+	if value, ok := _u.mutation.EnrichRetryAt(); ok {
+		_spec.SetField(actorprofile.FieldEnrichRetryAt, field.TypeTime, value)
+	}
+	if _u.mutation.EnrichRetryAtCleared() {
+		_spec.ClearField(actorprofile.FieldEnrichRetryAt, field.TypeTime)
 	}
 	if _u.mutation.SourcesCleared() {
 		edge := &sqlgraph.EdgeSpec{

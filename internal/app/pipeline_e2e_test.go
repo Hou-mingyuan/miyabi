@@ -408,10 +408,10 @@ func fixtureDetail() domain.MovieDetail {
 			ReleaseDate: "2026-08-01", Duration: 120, Rating: 4.5,
 			Thumbnail: "https://media.example/thumb.jpg", Cover: "https://media.example/cover.jpg",
 			Actors: []domain.Actor{
-				{ID: "actor-1", Name: "Actor", NameZHT: "演員", Gender: "female", Avatar: "https://media.example/actor.jpg"},
+				{ID: "actor-1", Name: "Actor", Gender: "female", Avatar: "https://media.example/actor.jpg"},
 				{ID: "actor-2", Name: "Actor Two", Gender: "male", Avatar: "https://media.example/actor-two.jpg"},
 			},
-			Tags:     []domain.Tag{{ID: "tag-1", Name: "Tag", NameZHT: "標籤", CategoryID: "category-1"}},
+			Tags:     []domain.Tag{{ID: "tag-1", Name: "Tag", CategoryID: "category-1"}},
 			Series:   &domain.Series{ID: "series-1", Name: "Series"},
 			Maker:    &domain.Maker{ID: "maker-1", Name: "Maker"},
 			Director: &domain.Director{ID: "director-1", Name: "Director"},

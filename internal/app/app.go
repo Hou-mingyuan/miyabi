@@ -46,6 +46,7 @@ import (
 const (
 	offlineSyncInterval  = 30 * time.Second
 	monitorCheckInterval = 5 * time.Minute
+	actorEnrichInterval  = 2 * time.Minute
 	// Bound a remote offline submission after detaching from its caller.
 	offlineSubmitTimeout = 2 * time.Minute
 )
@@ -66,6 +67,7 @@ type App struct {
 	embySvc   *emby.Service
 	library   *library.Service
 	export    *export.Manager
+	actorsSvc *actors.Service
 }
 
 // New initializes all services, database connections, and registers task handlers.
@@ -144,16 +146,19 @@ func New(cfg *config.Config, logger *slog.Logger) (_ *App, err error) {
 	fanza := providers.NewFANZA(proxy)
 	metadataSvc, err := metadata.New(ctx, store.Client,
 		fanza,
+		providers.NewAvwho(proxy),
 		providers.NewFC2(proxy),
 		providers.NewFC2DB(proxy),
 		providers.NewHEYZO(proxy),
 		providers.NewPacopacomama(proxy),
 		providers.NewJavDB(catalogueSvc),
 		providers.NewJavBus(javbusClient, proxy),
+		providers.NewJavBooks(proxy),
 		providers.NewR18(proxy),
 		providers.NewOnePondo(proxy),
 		providers.NewCodeAV(proxy),
 		providers.NewJav321(proxy),
+		providers.NewAvmoo(proxy),
 		providers.NewTokyoHot(proxy),
 		providers.NewHeydouga(proxy),
 		providers.NewCaribbeancom(proxy),
@@ -183,20 +188,31 @@ func New(cfg *config.Config, logger *slog.Logger) (_ *App, err error) {
 		cfg.DataDir,
 		netx.NewSafeDownloadClient(networkSvc.ProxyManager(), 30*time.Second),
 		actors.NewAVLeague(networkSvc.ProxyManager()),
+		actors.NewMinNano(networkSvc.ProxyManager()),
 	)
+	// Re-fetch provider aliases once for profiles enriched before aliases were
+	// captured; their next detail view then merges any profile they identify.
+	// Run this before reconciliation, which adds aliases of its own.
+	if reset, err := actorsSvc.BackfillActorAliases(ctx); err != nil {
+		logger.Warn("queue actor alias backfill failed", "error", err)
+	} else if reset > 0 {
+		logger.Info("queued actor alias backfill", "profiles", reset)
+	}
+	// Split compound provider names and merge profiles whose spellings overlap
+	// before any scrape can link new actors to a stale duplicate.
+	if merged, err := actorsSvc.ReconcileIdentities(ctx); err != nil {
+		logger.Warn("reconcile actor identities failed", "error", err)
+	} else if merged > 0 {
+		logger.Info("merged duplicate actor profiles", "count", merged)
+	}
 	monitorSvc := monitor.New(store.Client, catalogueSvc, fanza, followedActor(actorsSvc), taskSvc)
-	syncActors := cfg.EmbySyncActors
 	embySvc, err := emby.NewService(ctx, store.Client, emby.Config{
-		Enabled:    cfg.EmbyEnabled,
-		ServerURL:  cfg.EmbyServerURL,
-		APIKey:     cfg.EmbyAPIKey,
-		MediaPath:  cfg.EmbyMediaPath,
-		LocalDir:   cfg.EmbyDir,
-		SyncActors: &syncActors,
-		PublicURL:  cfg.PublicURL,
+		LocalDir:  cfg.EmbyDir,
+		PublicURL: cfg.PublicURL,
 	}, emby.Dependencies{
 		GFriends:          gfriendsClient,
 		Media:             metadataSvc,
+		Avatars:           actorsSvc,
 		ExportManager:     exportMgr,
 		ScheduleLocalScan: libSvc.ScheduleLocalScan,
 	})
@@ -224,7 +240,7 @@ func New(cfg *config.Config, logger *slog.Logger) (_ *App, err error) {
 
 	router := api.NewRouter(api.Dependencies{
 		Logger:         logger,
-		Access:         api.NewAccessGateService(cfg.AccessPassword, cfg.JWTSecret),
+		Access:         api.NewAccessGateService(cfg.AccessPassword, ""),
 		Catalogue:      catalogueSvc,
 		Metadata:       metadataSvc,
 		Drive:          driveSvc,
@@ -235,6 +251,7 @@ func New(cfg *config.Config, logger *slog.Logger) (_ *App, err error) {
 		STRM:           strm.New(store.Client, driveSvc),
 		Tasks:          &taskViews{Service: taskSvc, database: store.Client, library: libSvc},
 		Artwork:        scrapeSvc,
+		Images:         images,
 		Maintenance:    maintenanceSvc,
 		Logs:           maintenanceSvc,
 		Network:        networkSvc,
@@ -269,6 +286,7 @@ func New(cfg *config.Config, logger *slog.Logger) (_ *App, err error) {
 		embySvc:   embySvc,
 		library:   libSvc,
 		export:    exportMgr,
+		actorsSvc: actorsSvc,
 	}, nil
 }
 
@@ -311,6 +329,14 @@ func (a *App) Run(ctx context.Context) error {
 	})
 	workers.Go(func() {
 		tasks.RunPeriodic(ctx, a.logger, "monitor", monitorCheckInterval, nil, a.monitors.Check)
+	})
+	workers.Go(func() {
+		tasks.RunPeriodic(ctx, a.logger, "actor enrich", actorEnrichInterval, nil, a.actorsSvc.EnrichPending)
+	})
+	workers.Go(func() {
+		// av-league paces itself at one request a minute, so its queue needs its
+		// own worker instead of sharing a round budget with the quick providers.
+		tasks.RunPeriodic(ctx, a.logger, "actor enrich slow", actorEnrichInterval, nil, a.actorsSvc.EnrichSlowProviders)
 	})
 
 	serverError := make(chan error, 1)

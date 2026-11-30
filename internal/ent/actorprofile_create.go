@@ -65,20 +65,6 @@ func (_c *ActorProfileCreate) SetName(v string) *ActorProfileCreate {
 	return _c
 }
 
-// SetNameZht sets the "name_zht" field.
-func (_c *ActorProfileCreate) SetNameZht(v string) *ActorProfileCreate {
-	_c.mutation.SetNameZht(v)
-	return _c
-}
-
-// SetNillableNameZht sets the "name_zht" field if the given value is not nil.
-func (_c *ActorProfileCreate) SetNillableNameZht(v *string) *ActorProfileCreate {
-	if v != nil {
-		_c.SetNameZht(*v)
-	}
-	return _c
-}
-
 // SetGender sets the "gender" field.
 func (_c *ActorProfileCreate) SetGender(v actorprofile.Gender) *ActorProfileCreate {
 	_c.mutation.SetGender(v)
@@ -261,6 +247,12 @@ func (_c *ActorProfileCreate) SetNillableSourceURL(v *string) *ActorProfileCreat
 	return _c
 }
 
+// SetSourceUrls sets the "source_urls" field.
+func (_c *ActorProfileCreate) SetSourceUrls(v map[string]string) *ActorProfileCreate {
+	_c.mutation.SetSourceUrls(v)
+	return _c
+}
+
 // SetEnrichedAt sets the "enriched_at" field.
 func (_c *ActorProfileCreate) SetEnrichedAt(v time.Time) *ActorProfileCreate {
 	_c.mutation.SetEnrichedAt(v)
@@ -271,6 +263,34 @@ func (_c *ActorProfileCreate) SetEnrichedAt(v time.Time) *ActorProfileCreate {
 func (_c *ActorProfileCreate) SetNillableEnrichedAt(v *time.Time) *ActorProfileCreate {
 	if v != nil {
 		_c.SetEnrichedAt(*v)
+	}
+	return _c
+}
+
+// SetEnrichedProviders sets the "enriched_providers" field.
+func (_c *ActorProfileCreate) SetEnrichedProviders(v string) *ActorProfileCreate {
+	_c.mutation.SetEnrichedProviders(v)
+	return _c
+}
+
+// SetNillableEnrichedProviders sets the "enriched_providers" field if the given value is not nil.
+func (_c *ActorProfileCreate) SetNillableEnrichedProviders(v *string) *ActorProfileCreate {
+	if v != nil {
+		_c.SetEnrichedProviders(*v)
+	}
+	return _c
+}
+
+// SetEnrichRetryAt sets the "enrich_retry_at" field.
+func (_c *ActorProfileCreate) SetEnrichRetryAt(v time.Time) *ActorProfileCreate {
+	_c.mutation.SetEnrichRetryAt(v)
+	return _c
+}
+
+// SetNillableEnrichRetryAt sets the "enrich_retry_at" field if the given value is not nil.
+func (_c *ActorProfileCreate) SetNillableEnrichRetryAt(v *time.Time) *ActorProfileCreate {
+	if v != nil {
+		_c.SetEnrichRetryAt(*v)
 	}
 	return _c
 }
@@ -367,6 +387,10 @@ func (_c *ActorProfileCreate) defaults() {
 		v := actorprofile.DefaultGender
 		_c.mutation.SetGender(v)
 	}
+	if _, ok := _c.mutation.EnrichedProviders(); !ok {
+		v := actorprofile.DefaultEnrichedProviders
+		_c.mutation.SetEnrichedProviders(v)
+	}
 }
 
 // check runs all checks and user-defined validators on the builder.
@@ -400,6 +424,9 @@ func (_c *ActorProfileCreate) check() error {
 		if err := actorprofile.GenderValidator(v); err != nil {
 			return &ValidationError{Name: "gender", err: fmt.Errorf(`ent: validator failed for field "ActorProfile.gender": %w`, err)}
 		}
+	}
+	if _, ok := _c.mutation.EnrichedProviders(); !ok {
+		return &ValidationError{Name: "enriched_providers", err: errors.New(`ent: missing required field "ActorProfile.enriched_providers"`)}
 	}
 	return nil
 }
@@ -443,10 +470,6 @@ func (_c *ActorProfileCreate) createSpec() (*ActorProfile, *sqlgraph.CreateSpec)
 	if value, ok := _c.mutation.Name(); ok {
 		_spec.SetField(actorprofile.FieldName, field.TypeString, value)
 		_node.Name = value
-	}
-	if value, ok := _c.mutation.NameZht(); ok {
-		_spec.SetField(actorprofile.FieldNameZht, field.TypeString, value)
-		_node.NameZht = &value
 	}
 	if value, ok := _c.mutation.Gender(); ok {
 		_spec.SetField(actorprofile.FieldGender, field.TypeEnum, value)
@@ -500,9 +523,21 @@ func (_c *ActorProfileCreate) createSpec() (*ActorProfile, *sqlgraph.CreateSpec)
 		_spec.SetField(actorprofile.FieldSourceURL, field.TypeString, value)
 		_node.SourceURL = &value
 	}
+	if value, ok := _c.mutation.SourceUrls(); ok {
+		_spec.SetField(actorprofile.FieldSourceUrls, field.TypeJSON, value)
+		_node.SourceUrls = value
+	}
 	if value, ok := _c.mutation.EnrichedAt(); ok {
 		_spec.SetField(actorprofile.FieldEnrichedAt, field.TypeTime, value)
 		_node.EnrichedAt = &value
+	}
+	if value, ok := _c.mutation.EnrichedProviders(); ok {
+		_spec.SetField(actorprofile.FieldEnrichedProviders, field.TypeString, value)
+		_node.EnrichedProviders = value
+	}
+	if value, ok := _c.mutation.EnrichRetryAt(); ok {
+		_spec.SetField(actorprofile.FieldEnrichRetryAt, field.TypeTime, value)
+		_node.EnrichRetryAt = &value
 	}
 	if nodes := _c.mutation.SourcesIDs(); len(nodes) > 0 {
 		edge := &sqlgraph.EdgeSpec{
@@ -637,24 +672,6 @@ func (u *ActorProfileUpsert) SetName(v string) *ActorProfileUpsert {
 // UpdateName sets the "name" field to the value that was provided on create.
 func (u *ActorProfileUpsert) UpdateName() *ActorProfileUpsert {
 	u.SetExcluded(actorprofile.FieldName)
-	return u
-}
-
-// SetNameZht sets the "name_zht" field.
-func (u *ActorProfileUpsert) SetNameZht(v string) *ActorProfileUpsert {
-	u.Set(actorprofile.FieldNameZht, v)
-	return u
-}
-
-// UpdateNameZht sets the "name_zht" field to the value that was provided on create.
-func (u *ActorProfileUpsert) UpdateNameZht() *ActorProfileUpsert {
-	u.SetExcluded(actorprofile.FieldNameZht)
-	return u
-}
-
-// ClearNameZht clears the value of the "name_zht" field.
-func (u *ActorProfileUpsert) ClearNameZht() *ActorProfileUpsert {
-	u.SetNull(actorprofile.FieldNameZht)
 	return u
 }
 
@@ -892,6 +909,24 @@ func (u *ActorProfileUpsert) ClearSourceURL() *ActorProfileUpsert {
 	return u
 }
 
+// SetSourceUrls sets the "source_urls" field.
+func (u *ActorProfileUpsert) SetSourceUrls(v map[string]string) *ActorProfileUpsert {
+	u.Set(actorprofile.FieldSourceUrls, v)
+	return u
+}
+
+// UpdateSourceUrls sets the "source_urls" field to the value that was provided on create.
+func (u *ActorProfileUpsert) UpdateSourceUrls() *ActorProfileUpsert {
+	u.SetExcluded(actorprofile.FieldSourceUrls)
+	return u
+}
+
+// ClearSourceUrls clears the value of the "source_urls" field.
+func (u *ActorProfileUpsert) ClearSourceUrls() *ActorProfileUpsert {
+	u.SetNull(actorprofile.FieldSourceUrls)
+	return u
+}
+
 // SetEnrichedAt sets the "enriched_at" field.
 func (u *ActorProfileUpsert) SetEnrichedAt(v time.Time) *ActorProfileUpsert {
 	u.Set(actorprofile.FieldEnrichedAt, v)
@@ -907,6 +942,36 @@ func (u *ActorProfileUpsert) UpdateEnrichedAt() *ActorProfileUpsert {
 // ClearEnrichedAt clears the value of the "enriched_at" field.
 func (u *ActorProfileUpsert) ClearEnrichedAt() *ActorProfileUpsert {
 	u.SetNull(actorprofile.FieldEnrichedAt)
+	return u
+}
+
+// SetEnrichedProviders sets the "enriched_providers" field.
+func (u *ActorProfileUpsert) SetEnrichedProviders(v string) *ActorProfileUpsert {
+	u.Set(actorprofile.FieldEnrichedProviders, v)
+	return u
+}
+
+// UpdateEnrichedProviders sets the "enriched_providers" field to the value that was provided on create.
+func (u *ActorProfileUpsert) UpdateEnrichedProviders() *ActorProfileUpsert {
+	u.SetExcluded(actorprofile.FieldEnrichedProviders)
+	return u
+}
+
+// SetEnrichRetryAt sets the "enrich_retry_at" field.
+func (u *ActorProfileUpsert) SetEnrichRetryAt(v time.Time) *ActorProfileUpsert {
+	u.Set(actorprofile.FieldEnrichRetryAt, v)
+	return u
+}
+
+// UpdateEnrichRetryAt sets the "enrich_retry_at" field to the value that was provided on create.
+func (u *ActorProfileUpsert) UpdateEnrichRetryAt() *ActorProfileUpsert {
+	u.SetExcluded(actorprofile.FieldEnrichRetryAt)
+	return u
+}
+
+// ClearEnrichRetryAt clears the value of the "enrich_retry_at" field.
+func (u *ActorProfileUpsert) ClearEnrichRetryAt() *ActorProfileUpsert {
+	u.SetNull(actorprofile.FieldEnrichRetryAt)
 	return u
 }
 
@@ -994,27 +1059,6 @@ func (u *ActorProfileUpsertOne) SetName(v string) *ActorProfileUpsertOne {
 func (u *ActorProfileUpsertOne) UpdateName() *ActorProfileUpsertOne {
 	return u.Update(func(s *ActorProfileUpsert) {
 		s.UpdateName()
-	})
-}
-
-// SetNameZht sets the "name_zht" field.
-func (u *ActorProfileUpsertOne) SetNameZht(v string) *ActorProfileUpsertOne {
-	return u.Update(func(s *ActorProfileUpsert) {
-		s.SetNameZht(v)
-	})
-}
-
-// UpdateNameZht sets the "name_zht" field to the value that was provided on create.
-func (u *ActorProfileUpsertOne) UpdateNameZht() *ActorProfileUpsertOne {
-	return u.Update(func(s *ActorProfileUpsert) {
-		s.UpdateNameZht()
-	})
-}
-
-// ClearNameZht clears the value of the "name_zht" field.
-func (u *ActorProfileUpsertOne) ClearNameZht() *ActorProfileUpsertOne {
-	return u.Update(func(s *ActorProfileUpsert) {
-		s.ClearNameZht()
 	})
 }
 
@@ -1291,6 +1335,27 @@ func (u *ActorProfileUpsertOne) ClearSourceURL() *ActorProfileUpsertOne {
 	})
 }
 
+// SetSourceUrls sets the "source_urls" field.
+func (u *ActorProfileUpsertOne) SetSourceUrls(v map[string]string) *ActorProfileUpsertOne {
+	return u.Update(func(s *ActorProfileUpsert) {
+		s.SetSourceUrls(v)
+	})
+}
+
+// UpdateSourceUrls sets the "source_urls" field to the value that was provided on create.
+func (u *ActorProfileUpsertOne) UpdateSourceUrls() *ActorProfileUpsertOne {
+	return u.Update(func(s *ActorProfileUpsert) {
+		s.UpdateSourceUrls()
+	})
+}
+
+// ClearSourceUrls clears the value of the "source_urls" field.
+func (u *ActorProfileUpsertOne) ClearSourceUrls() *ActorProfileUpsertOne {
+	return u.Update(func(s *ActorProfileUpsert) {
+		s.ClearSourceUrls()
+	})
+}
+
 // SetEnrichedAt sets the "enriched_at" field.
 func (u *ActorProfileUpsertOne) SetEnrichedAt(v time.Time) *ActorProfileUpsertOne {
 	return u.Update(func(s *ActorProfileUpsert) {
@@ -1309,6 +1374,41 @@ func (u *ActorProfileUpsertOne) UpdateEnrichedAt() *ActorProfileUpsertOne {
 func (u *ActorProfileUpsertOne) ClearEnrichedAt() *ActorProfileUpsertOne {
 	return u.Update(func(s *ActorProfileUpsert) {
 		s.ClearEnrichedAt()
+	})
+}
+
+// SetEnrichedProviders sets the "enriched_providers" field.
+func (u *ActorProfileUpsertOne) SetEnrichedProviders(v string) *ActorProfileUpsertOne {
+	return u.Update(func(s *ActorProfileUpsert) {
+		s.SetEnrichedProviders(v)
+	})
+}
+
+// UpdateEnrichedProviders sets the "enriched_providers" field to the value that was provided on create.
+func (u *ActorProfileUpsertOne) UpdateEnrichedProviders() *ActorProfileUpsertOne {
+	return u.Update(func(s *ActorProfileUpsert) {
+		s.UpdateEnrichedProviders()
+	})
+}
+
+// SetEnrichRetryAt sets the "enrich_retry_at" field.
+func (u *ActorProfileUpsertOne) SetEnrichRetryAt(v time.Time) *ActorProfileUpsertOne {
+	return u.Update(func(s *ActorProfileUpsert) {
+		s.SetEnrichRetryAt(v)
+	})
+}
+
+// UpdateEnrichRetryAt sets the "enrich_retry_at" field to the value that was provided on create.
+func (u *ActorProfileUpsertOne) UpdateEnrichRetryAt() *ActorProfileUpsertOne {
+	return u.Update(func(s *ActorProfileUpsert) {
+		s.UpdateEnrichRetryAt()
+	})
+}
+
+// ClearEnrichRetryAt clears the value of the "enrich_retry_at" field.
+func (u *ActorProfileUpsertOne) ClearEnrichRetryAt() *ActorProfileUpsertOne {
+	return u.Update(func(s *ActorProfileUpsert) {
+		s.ClearEnrichRetryAt()
 	})
 }
 
@@ -1562,27 +1662,6 @@ func (u *ActorProfileUpsertBulk) SetName(v string) *ActorProfileUpsertBulk {
 func (u *ActorProfileUpsertBulk) UpdateName() *ActorProfileUpsertBulk {
 	return u.Update(func(s *ActorProfileUpsert) {
 		s.UpdateName()
-	})
-}
-
-// SetNameZht sets the "name_zht" field.
-func (u *ActorProfileUpsertBulk) SetNameZht(v string) *ActorProfileUpsertBulk {
-	return u.Update(func(s *ActorProfileUpsert) {
-		s.SetNameZht(v)
-	})
-}
-
-// UpdateNameZht sets the "name_zht" field to the value that was provided on create.
-func (u *ActorProfileUpsertBulk) UpdateNameZht() *ActorProfileUpsertBulk {
-	return u.Update(func(s *ActorProfileUpsert) {
-		s.UpdateNameZht()
-	})
-}
-
-// ClearNameZht clears the value of the "name_zht" field.
-func (u *ActorProfileUpsertBulk) ClearNameZht() *ActorProfileUpsertBulk {
-	return u.Update(func(s *ActorProfileUpsert) {
-		s.ClearNameZht()
 	})
 }
 
@@ -1859,6 +1938,27 @@ func (u *ActorProfileUpsertBulk) ClearSourceURL() *ActorProfileUpsertBulk {
 	})
 }
 
+// SetSourceUrls sets the "source_urls" field.
+func (u *ActorProfileUpsertBulk) SetSourceUrls(v map[string]string) *ActorProfileUpsertBulk {
+	return u.Update(func(s *ActorProfileUpsert) {
+		s.SetSourceUrls(v)
+	})
+}
+
+// UpdateSourceUrls sets the "source_urls" field to the value that was provided on create.
+func (u *ActorProfileUpsertBulk) UpdateSourceUrls() *ActorProfileUpsertBulk {
+	return u.Update(func(s *ActorProfileUpsert) {
+		s.UpdateSourceUrls()
+	})
+}
+
+// ClearSourceUrls clears the value of the "source_urls" field.
+func (u *ActorProfileUpsertBulk) ClearSourceUrls() *ActorProfileUpsertBulk {
+	return u.Update(func(s *ActorProfileUpsert) {
+		s.ClearSourceUrls()
+	})
+}
+
 // SetEnrichedAt sets the "enriched_at" field.
 func (u *ActorProfileUpsertBulk) SetEnrichedAt(v time.Time) *ActorProfileUpsertBulk {
 	return u.Update(func(s *ActorProfileUpsert) {
@@ -1877,6 +1977,41 @@ func (u *ActorProfileUpsertBulk) UpdateEnrichedAt() *ActorProfileUpsertBulk {
 func (u *ActorProfileUpsertBulk) ClearEnrichedAt() *ActorProfileUpsertBulk {
 	return u.Update(func(s *ActorProfileUpsert) {
 		s.ClearEnrichedAt()
+	})
+}
+
+// SetEnrichedProviders sets the "enriched_providers" field.
+func (u *ActorProfileUpsertBulk) SetEnrichedProviders(v string) *ActorProfileUpsertBulk {
+	return u.Update(func(s *ActorProfileUpsert) {
+		s.SetEnrichedProviders(v)
+	})
+}
+
+// UpdateEnrichedProviders sets the "enriched_providers" field to the value that was provided on create.
+func (u *ActorProfileUpsertBulk) UpdateEnrichedProviders() *ActorProfileUpsertBulk {
+	return u.Update(func(s *ActorProfileUpsert) {
+		s.UpdateEnrichedProviders()
+	})
+}
+
+// SetEnrichRetryAt sets the "enrich_retry_at" field.
+func (u *ActorProfileUpsertBulk) SetEnrichRetryAt(v time.Time) *ActorProfileUpsertBulk {
+	return u.Update(func(s *ActorProfileUpsert) {
+		s.SetEnrichRetryAt(v)
+	})
+}
+
+// UpdateEnrichRetryAt sets the "enrich_retry_at" field to the value that was provided on create.
+func (u *ActorProfileUpsertBulk) UpdateEnrichRetryAt() *ActorProfileUpsertBulk {
+	return u.Update(func(s *ActorProfileUpsert) {
+		s.UpdateEnrichRetryAt()
+	})
+}
+
+// ClearEnrichRetryAt clears the value of the "enrich_retry_at" field.
+func (u *ActorProfileUpsertBulk) ClearEnrichRetryAt() *ActorProfileUpsertBulk {
+	return u.Update(func(s *ActorProfileUpsert) {
+		s.ClearEnrichRetryAt()
 	})
 }
 

@@ -7,6 +7,7 @@ import type { PanDirectory } from '@/api/pan'
 import { useTaskStreamConnected } from '@/api/task-stream'
 
 export type LibrarySource = {
+  provider?: string
   account_id: string
   directory: PanDirectory
 }
@@ -30,6 +31,7 @@ export type ScanTask = TaskBase & {
   movie_id?: number
   code?: string
   rebuild?: boolean
+  bulk_rescrape?: boolean
   source: LibrarySource
   offline_task_id?: number
   paused?: boolean

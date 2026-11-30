@@ -76,7 +76,6 @@ type ActorMutation struct {
 	provider       *string
 	source_id      *string
 	name           *string
-	name_zht       *string
 	gender         *actor.Gender
 	avatar         *string
 	clearedFields  map[string]struct{}
@@ -368,55 +367,6 @@ func (m *ActorMutation) ResetName() {
 	m.name = nil
 }
 
-// SetNameZht sets the "name_zht" field.
-func (m *ActorMutation) SetNameZht(s string) {
-	m.name_zht = &s
-}
-
-// NameZht returns the value of the "name_zht" field in the mutation.
-func (m *ActorMutation) NameZht() (r string, exists bool) {
-	v := m.name_zht
-	if v == nil {
-		return
-	}
-	return *v, true
-}
-
-// OldNameZht returns the old "name_zht" field's value of the Actor entity.
-// If the Actor object wasn't provided to the builder, the object is fetched from the database.
-// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
-func (m *ActorMutation) OldNameZht(ctx context.Context) (v *string, err error) {
-	if !m.op.Is(OpUpdateOne) {
-		return v, errors.New("OldNameZht is only allowed on UpdateOne operations")
-	}
-	if m.id == nil || m.oldValue == nil {
-		return v, errors.New("OldNameZht requires an ID field in the mutation")
-	}
-	oldValue, err := m.oldValue(ctx)
-	if err != nil {
-		return v, fmt.Errorf("querying old value for OldNameZht: %w", err)
-	}
-	return oldValue.NameZht, nil
-}
-
-// ClearNameZht clears the value of the "name_zht" field.
-func (m *ActorMutation) ClearNameZht() {
-	m.name_zht = nil
-	m.clearedFields[actor.FieldNameZht] = struct{}{}
-}
-
-// NameZhtCleared returns if the "name_zht" field was cleared in this mutation.
-func (m *ActorMutation) NameZhtCleared() bool {
-	_, ok := m.clearedFields[actor.FieldNameZht]
-	return ok
-}
-
-// ResetNameZht resets all changes to the "name_zht" field.
-func (m *ActorMutation) ResetNameZht() {
-	m.name_zht = nil
-	delete(m.clearedFields, actor.FieldNameZht)
-}
-
 // SetGender sets the "gender" field.
 func (m *ActorMutation) SetGender(a actor.Gender) {
 	m.gender = &a
@@ -629,7 +579,7 @@ func (m *ActorMutation) Type() string {
 // order to get all numeric fields that were incremented/decremented, call
 // AddedFields().
 func (m *ActorMutation) Fields() []string {
-	fields := make([]string, 0, 8)
+	fields := make([]string, 0, 7)
 	if m.created_at != nil {
 		fields = append(fields, actor.FieldCreatedAt)
 	}
@@ -644,9 +594,6 @@ func (m *ActorMutation) Fields() []string {
 	}
 	if m.name != nil {
 		fields = append(fields, actor.FieldName)
-	}
-	if m.name_zht != nil {
-		fields = append(fields, actor.FieldNameZht)
 	}
 	if m.gender != nil {
 		fields = append(fields, actor.FieldGender)
@@ -672,8 +619,6 @@ func (m *ActorMutation) Field(name string) (ent.Value, bool) {
 		return m.SourceID()
 	case actor.FieldName:
 		return m.Name()
-	case actor.FieldNameZht:
-		return m.NameZht()
 	case actor.FieldGender:
 		return m.Gender()
 	case actor.FieldAvatar:
@@ -697,8 +642,6 @@ func (m *ActorMutation) OldField(ctx context.Context, name string) (ent.Value, e
 		return m.OldSourceID(ctx)
 	case actor.FieldName:
 		return m.OldName(ctx)
-	case actor.FieldNameZht:
-		return m.OldNameZht(ctx)
 	case actor.FieldGender:
 		return m.OldGender(ctx)
 	case actor.FieldAvatar:
@@ -747,13 +690,6 @@ func (m *ActorMutation) SetField(name string, value ent.Value) error {
 		}
 		m.SetName(v)
 		return nil
-	case actor.FieldNameZht:
-		v, ok := value.(string)
-		if !ok {
-			return fmt.Errorf("unexpected type %T for field %s", value, name)
-		}
-		m.SetNameZht(v)
-		return nil
 	case actor.FieldGender:
 		v, ok := value.(actor.Gender)
 		if !ok {
@@ -798,9 +734,6 @@ func (m *ActorMutation) AddField(name string, value ent.Value) error {
 // mutation.
 func (m *ActorMutation) ClearedFields() []string {
 	var fields []string
-	if m.FieldCleared(actor.FieldNameZht) {
-		fields = append(fields, actor.FieldNameZht)
-	}
 	if m.FieldCleared(actor.FieldAvatar) {
 		fields = append(fields, actor.FieldAvatar)
 	}
@@ -818,9 +751,6 @@ func (m *ActorMutation) FieldCleared(name string) bool {
 // error if the field is not defined in the schema.
 func (m *ActorMutation) ClearField(name string) error {
 	switch name {
-	case actor.FieldNameZht:
-		m.ClearNameZht()
-		return nil
 	case actor.FieldAvatar:
 		m.ClearAvatar()
 		return nil
@@ -846,9 +776,6 @@ func (m *ActorMutation) ResetField(name string) error {
 		return nil
 	case actor.FieldName:
 		m.ResetName()
-		return nil
-	case actor.FieldNameZht:
-		m.ResetNameZht()
 		return nil
 	case actor.FieldGender:
 		m.ResetGender()
@@ -2273,42 +2200,44 @@ func (m *ActorImageMutation) ResetEdge(name string) error {
 // ActorProfileMutation represents an operation that mutates the ActorProfile nodes in the graph.
 type ActorProfileMutation struct {
 	config
-	op             Op
-	typ            string
-	id             *int
-	created_at     *time.Time
-	updated_at     *time.Time
-	match_key      *string
-	name           *string
-	name_zht       *string
-	gender         *actorprofile.Gender
-	avatar         *string
-	summary        *string
-	birthday       *string
-	height         *int
-	addheight      *int
-	cup_size       *string
-	measurements   *string
-	blood_type     *string
-	nationality    *string
-	hobby          *string
-	skill          *string
-	debut_date     *string
-	source_url     *string
-	enriched_at    *time.Time
-	clearedFields  map[string]struct{}
-	sources        map[int]struct{}
-	removedsources map[int]struct{}
-	clearedsources bool
-	aliases        map[int]struct{}
-	removedaliases map[int]struct{}
-	clearedaliases bool
-	images         map[int]struct{}
-	removedimages  map[int]struct{}
-	clearedimages  bool
-	done           bool
-	oldValue       func(context.Context) (*ActorProfile, error)
-	predicates     []predicate.ActorProfile
+	op                 Op
+	typ                string
+	id                 *int
+	created_at         *time.Time
+	updated_at         *time.Time
+	match_key          *string
+	name               *string
+	gender             *actorprofile.Gender
+	avatar             *string
+	summary            *string
+	birthday           *string
+	height             *int
+	addheight          *int
+	cup_size           *string
+	measurements       *string
+	blood_type         *string
+	nationality        *string
+	hobby              *string
+	skill              *string
+	debut_date         *string
+	source_url         *string
+	source_urls        *map[string]string
+	enriched_at        *time.Time
+	enriched_providers *string
+	enrich_retry_at    *time.Time
+	clearedFields      map[string]struct{}
+	sources            map[int]struct{}
+	removedsources     map[int]struct{}
+	clearedsources     bool
+	aliases            map[int]struct{}
+	removedaliases     map[int]struct{}
+	clearedaliases     bool
+	images             map[int]struct{}
+	removedimages      map[int]struct{}
+	clearedimages      bool
+	done               bool
+	oldValue           func(context.Context) (*ActorProfile, error)
+	predicates         []predicate.ActorProfile
 }
 
 var _ ent.Mutation = (*ActorProfileMutation)(nil)
@@ -2551,55 +2480,6 @@ func (m *ActorProfileMutation) OldName(ctx context.Context) (v string, err error
 // ResetName resets all changes to the "name" field.
 func (m *ActorProfileMutation) ResetName() {
 	m.name = nil
-}
-
-// SetNameZht sets the "name_zht" field.
-func (m *ActorProfileMutation) SetNameZht(s string) {
-	m.name_zht = &s
-}
-
-// NameZht returns the value of the "name_zht" field in the mutation.
-func (m *ActorProfileMutation) NameZht() (r string, exists bool) {
-	v := m.name_zht
-	if v == nil {
-		return
-	}
-	return *v, true
-}
-
-// OldNameZht returns the old "name_zht" field's value of the ActorProfile entity.
-// If the ActorProfile object wasn't provided to the builder, the object is fetched from the database.
-// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
-func (m *ActorProfileMutation) OldNameZht(ctx context.Context) (v *string, err error) {
-	if !m.op.Is(OpUpdateOne) {
-		return v, errors.New("OldNameZht is only allowed on UpdateOne operations")
-	}
-	if m.id == nil || m.oldValue == nil {
-		return v, errors.New("OldNameZht requires an ID field in the mutation")
-	}
-	oldValue, err := m.oldValue(ctx)
-	if err != nil {
-		return v, fmt.Errorf("querying old value for OldNameZht: %w", err)
-	}
-	return oldValue.NameZht, nil
-}
-
-// ClearNameZht clears the value of the "name_zht" field.
-func (m *ActorProfileMutation) ClearNameZht() {
-	m.name_zht = nil
-	m.clearedFields[actorprofile.FieldNameZht] = struct{}{}
-}
-
-// NameZhtCleared returns if the "name_zht" field was cleared in this mutation.
-func (m *ActorProfileMutation) NameZhtCleared() bool {
-	_, ok := m.clearedFields[actorprofile.FieldNameZht]
-	return ok
-}
-
-// ResetNameZht resets all changes to the "name_zht" field.
-func (m *ActorProfileMutation) ResetNameZht() {
-	m.name_zht = nil
-	delete(m.clearedFields, actorprofile.FieldNameZht)
 }
 
 // SetGender sets the "gender" field.
@@ -3247,6 +3127,55 @@ func (m *ActorProfileMutation) ResetSourceURL() {
 	delete(m.clearedFields, actorprofile.FieldSourceURL)
 }
 
+// SetSourceUrls sets the "source_urls" field.
+func (m *ActorProfileMutation) SetSourceUrls(value map[string]string) {
+	m.source_urls = &value
+}
+
+// SourceUrls returns the value of the "source_urls" field in the mutation.
+func (m *ActorProfileMutation) SourceUrls() (r map[string]string, exists bool) {
+	v := m.source_urls
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldSourceUrls returns the old "source_urls" field's value of the ActorProfile entity.
+// If the ActorProfile object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *ActorProfileMutation) OldSourceUrls(ctx context.Context) (v map[string]string, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldSourceUrls is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldSourceUrls requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldSourceUrls: %w", err)
+	}
+	return oldValue.SourceUrls, nil
+}
+
+// ClearSourceUrls clears the value of the "source_urls" field.
+func (m *ActorProfileMutation) ClearSourceUrls() {
+	m.source_urls = nil
+	m.clearedFields[actorprofile.FieldSourceUrls] = struct{}{}
+}
+
+// SourceUrlsCleared returns if the "source_urls" field was cleared in this mutation.
+func (m *ActorProfileMutation) SourceUrlsCleared() bool {
+	_, ok := m.clearedFields[actorprofile.FieldSourceUrls]
+	return ok
+}
+
+// ResetSourceUrls resets all changes to the "source_urls" field.
+func (m *ActorProfileMutation) ResetSourceUrls() {
+	m.source_urls = nil
+	delete(m.clearedFields, actorprofile.FieldSourceUrls)
+}
+
 // SetEnrichedAt sets the "enriched_at" field.
 func (m *ActorProfileMutation) SetEnrichedAt(t time.Time) {
 	m.enriched_at = &t
@@ -3294,6 +3223,91 @@ func (m *ActorProfileMutation) EnrichedAtCleared() bool {
 func (m *ActorProfileMutation) ResetEnrichedAt() {
 	m.enriched_at = nil
 	delete(m.clearedFields, actorprofile.FieldEnrichedAt)
+}
+
+// SetEnrichedProviders sets the "enriched_providers" field.
+func (m *ActorProfileMutation) SetEnrichedProviders(s string) {
+	m.enriched_providers = &s
+}
+
+// EnrichedProviders returns the value of the "enriched_providers" field in the mutation.
+func (m *ActorProfileMutation) EnrichedProviders() (r string, exists bool) {
+	v := m.enriched_providers
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldEnrichedProviders returns the old "enriched_providers" field's value of the ActorProfile entity.
+// If the ActorProfile object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *ActorProfileMutation) OldEnrichedProviders(ctx context.Context) (v string, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldEnrichedProviders is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldEnrichedProviders requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldEnrichedProviders: %w", err)
+	}
+	return oldValue.EnrichedProviders, nil
+}
+
+// ResetEnrichedProviders resets all changes to the "enriched_providers" field.
+func (m *ActorProfileMutation) ResetEnrichedProviders() {
+	m.enriched_providers = nil
+}
+
+// SetEnrichRetryAt sets the "enrich_retry_at" field.
+func (m *ActorProfileMutation) SetEnrichRetryAt(t time.Time) {
+	m.enrich_retry_at = &t
+}
+
+// EnrichRetryAt returns the value of the "enrich_retry_at" field in the mutation.
+func (m *ActorProfileMutation) EnrichRetryAt() (r time.Time, exists bool) {
+	v := m.enrich_retry_at
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldEnrichRetryAt returns the old "enrich_retry_at" field's value of the ActorProfile entity.
+// If the ActorProfile object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *ActorProfileMutation) OldEnrichRetryAt(ctx context.Context) (v *time.Time, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldEnrichRetryAt is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldEnrichRetryAt requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldEnrichRetryAt: %w", err)
+	}
+	return oldValue.EnrichRetryAt, nil
+}
+
+// ClearEnrichRetryAt clears the value of the "enrich_retry_at" field.
+func (m *ActorProfileMutation) ClearEnrichRetryAt() {
+	m.enrich_retry_at = nil
+	m.clearedFields[actorprofile.FieldEnrichRetryAt] = struct{}{}
+}
+
+// EnrichRetryAtCleared returns if the "enrich_retry_at" field was cleared in this mutation.
+func (m *ActorProfileMutation) EnrichRetryAtCleared() bool {
+	_, ok := m.clearedFields[actorprofile.FieldEnrichRetryAt]
+	return ok
+}
+
+// ResetEnrichRetryAt resets all changes to the "enrich_retry_at" field.
+func (m *ActorProfileMutation) ResetEnrichRetryAt() {
+	m.enrich_retry_at = nil
+	delete(m.clearedFields, actorprofile.FieldEnrichRetryAt)
 }
 
 // AddSourceIDs adds the "sources" edge to the Actor entity by ids.
@@ -3492,7 +3506,7 @@ func (m *ActorProfileMutation) Type() string {
 // order to get all numeric fields that were incremented/decremented, call
 // AddedFields().
 func (m *ActorProfileMutation) Fields() []string {
-	fields := make([]string, 0, 19)
+	fields := make([]string, 0, 21)
 	if m.created_at != nil {
 		fields = append(fields, actorprofile.FieldCreatedAt)
 	}
@@ -3504,9 +3518,6 @@ func (m *ActorProfileMutation) Fields() []string {
 	}
 	if m.name != nil {
 		fields = append(fields, actorprofile.FieldName)
-	}
-	if m.name_zht != nil {
-		fields = append(fields, actorprofile.FieldNameZht)
 	}
 	if m.gender != nil {
 		fields = append(fields, actorprofile.FieldGender)
@@ -3547,8 +3558,17 @@ func (m *ActorProfileMutation) Fields() []string {
 	if m.source_url != nil {
 		fields = append(fields, actorprofile.FieldSourceURL)
 	}
+	if m.source_urls != nil {
+		fields = append(fields, actorprofile.FieldSourceUrls)
+	}
 	if m.enriched_at != nil {
 		fields = append(fields, actorprofile.FieldEnrichedAt)
+	}
+	if m.enriched_providers != nil {
+		fields = append(fields, actorprofile.FieldEnrichedProviders)
+	}
+	if m.enrich_retry_at != nil {
+		fields = append(fields, actorprofile.FieldEnrichRetryAt)
 	}
 	return fields
 }
@@ -3566,8 +3586,6 @@ func (m *ActorProfileMutation) Field(name string) (ent.Value, bool) {
 		return m.MatchKey()
 	case actorprofile.FieldName:
 		return m.Name()
-	case actorprofile.FieldNameZht:
-		return m.NameZht()
 	case actorprofile.FieldGender:
 		return m.Gender()
 	case actorprofile.FieldAvatar:
@@ -3594,8 +3612,14 @@ func (m *ActorProfileMutation) Field(name string) (ent.Value, bool) {
 		return m.DebutDate()
 	case actorprofile.FieldSourceURL:
 		return m.SourceURL()
+	case actorprofile.FieldSourceUrls:
+		return m.SourceUrls()
 	case actorprofile.FieldEnrichedAt:
 		return m.EnrichedAt()
+	case actorprofile.FieldEnrichedProviders:
+		return m.EnrichedProviders()
+	case actorprofile.FieldEnrichRetryAt:
+		return m.EnrichRetryAt()
 	}
 	return nil, false
 }
@@ -3613,8 +3637,6 @@ func (m *ActorProfileMutation) OldField(ctx context.Context, name string) (ent.V
 		return m.OldMatchKey(ctx)
 	case actorprofile.FieldName:
 		return m.OldName(ctx)
-	case actorprofile.FieldNameZht:
-		return m.OldNameZht(ctx)
 	case actorprofile.FieldGender:
 		return m.OldGender(ctx)
 	case actorprofile.FieldAvatar:
@@ -3641,8 +3663,14 @@ func (m *ActorProfileMutation) OldField(ctx context.Context, name string) (ent.V
 		return m.OldDebutDate(ctx)
 	case actorprofile.FieldSourceURL:
 		return m.OldSourceURL(ctx)
+	case actorprofile.FieldSourceUrls:
+		return m.OldSourceUrls(ctx)
 	case actorprofile.FieldEnrichedAt:
 		return m.OldEnrichedAt(ctx)
+	case actorprofile.FieldEnrichedProviders:
+		return m.OldEnrichedProviders(ctx)
+	case actorprofile.FieldEnrichRetryAt:
+		return m.OldEnrichRetryAt(ctx)
 	}
 	return nil, fmt.Errorf("unknown ActorProfile field %s", name)
 }
@@ -3679,13 +3707,6 @@ func (m *ActorProfileMutation) SetField(name string, value ent.Value) error {
 			return fmt.Errorf("unexpected type %T for field %s", value, name)
 		}
 		m.SetName(v)
-		return nil
-	case actorprofile.FieldNameZht:
-		v, ok := value.(string)
-		if !ok {
-			return fmt.Errorf("unexpected type %T for field %s", value, name)
-		}
-		m.SetNameZht(v)
 		return nil
 	case actorprofile.FieldGender:
 		v, ok := value.(actorprofile.Gender)
@@ -3778,12 +3799,33 @@ func (m *ActorProfileMutation) SetField(name string, value ent.Value) error {
 		}
 		m.SetSourceURL(v)
 		return nil
+	case actorprofile.FieldSourceUrls:
+		v, ok := value.(map[string]string)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetSourceUrls(v)
+		return nil
 	case actorprofile.FieldEnrichedAt:
 		v, ok := value.(time.Time)
 		if !ok {
 			return fmt.Errorf("unexpected type %T for field %s", value, name)
 		}
 		m.SetEnrichedAt(v)
+		return nil
+	case actorprofile.FieldEnrichedProviders:
+		v, ok := value.(string)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetEnrichedProviders(v)
+		return nil
+	case actorprofile.FieldEnrichRetryAt:
+		v, ok := value.(time.Time)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetEnrichRetryAt(v)
 		return nil
 	}
 	return fmt.Errorf("unknown ActorProfile field %s", name)
@@ -3830,9 +3872,6 @@ func (m *ActorProfileMutation) AddField(name string, value ent.Value) error {
 // mutation.
 func (m *ActorProfileMutation) ClearedFields() []string {
 	var fields []string
-	if m.FieldCleared(actorprofile.FieldNameZht) {
-		fields = append(fields, actorprofile.FieldNameZht)
-	}
 	if m.FieldCleared(actorprofile.FieldAvatar) {
 		fields = append(fields, actorprofile.FieldAvatar)
 	}
@@ -3869,8 +3908,14 @@ func (m *ActorProfileMutation) ClearedFields() []string {
 	if m.FieldCleared(actorprofile.FieldSourceURL) {
 		fields = append(fields, actorprofile.FieldSourceURL)
 	}
+	if m.FieldCleared(actorprofile.FieldSourceUrls) {
+		fields = append(fields, actorprofile.FieldSourceUrls)
+	}
 	if m.FieldCleared(actorprofile.FieldEnrichedAt) {
 		fields = append(fields, actorprofile.FieldEnrichedAt)
+	}
+	if m.FieldCleared(actorprofile.FieldEnrichRetryAt) {
+		fields = append(fields, actorprofile.FieldEnrichRetryAt)
 	}
 	return fields
 }
@@ -3886,9 +3931,6 @@ func (m *ActorProfileMutation) FieldCleared(name string) bool {
 // error if the field is not defined in the schema.
 func (m *ActorProfileMutation) ClearField(name string) error {
 	switch name {
-	case actorprofile.FieldNameZht:
-		m.ClearNameZht()
-		return nil
 	case actorprofile.FieldAvatar:
 		m.ClearAvatar()
 		return nil
@@ -3925,8 +3967,14 @@ func (m *ActorProfileMutation) ClearField(name string) error {
 	case actorprofile.FieldSourceURL:
 		m.ClearSourceURL()
 		return nil
+	case actorprofile.FieldSourceUrls:
+		m.ClearSourceUrls()
+		return nil
 	case actorprofile.FieldEnrichedAt:
 		m.ClearEnrichedAt()
+		return nil
+	case actorprofile.FieldEnrichRetryAt:
+		m.ClearEnrichRetryAt()
 		return nil
 	}
 	return fmt.Errorf("unknown ActorProfile nullable field %s", name)
@@ -3947,9 +3995,6 @@ func (m *ActorProfileMutation) ResetField(name string) error {
 		return nil
 	case actorprofile.FieldName:
 		m.ResetName()
-		return nil
-	case actorprofile.FieldNameZht:
-		m.ResetNameZht()
 		return nil
 	case actorprofile.FieldGender:
 		m.ResetGender()
@@ -3990,8 +4035,17 @@ func (m *ActorProfileMutation) ResetField(name string) error {
 	case actorprofile.FieldSourceURL:
 		m.ResetSourceURL()
 		return nil
+	case actorprofile.FieldSourceUrls:
+		m.ResetSourceUrls()
+		return nil
 	case actorprofile.FieldEnrichedAt:
 		m.ResetEnrichedAt()
+		return nil
+	case actorprofile.FieldEnrichedProviders:
+		m.ResetEnrichedProviders()
+		return nil
+	case actorprofile.FieldEnrichRetryAt:
+		m.ResetEnrichRetryAt()
 		return nil
 	}
 	return fmt.Errorf("unknown ActorProfile field %s", name)
@@ -9924,6 +9978,7 @@ type PanAccountMutation struct {
 	created_at     *time.Time
 	updated_at     *time.Time
 	account_id     *string
+	provider       *string
 	access_token   *string
 	refresh_token  *string
 	expires_at     *time.Time
@@ -10140,6 +10195,42 @@ func (m *PanAccountMutation) OldAccountID(ctx context.Context) (v string, err er
 // ResetAccountID resets all changes to the "account_id" field.
 func (m *PanAccountMutation) ResetAccountID() {
 	m.account_id = nil
+}
+
+// SetProvider sets the "provider" field.
+func (m *PanAccountMutation) SetProvider(s string) {
+	m.provider = &s
+}
+
+// Provider returns the value of the "provider" field in the mutation.
+func (m *PanAccountMutation) Provider() (r string, exists bool) {
+	v := m.provider
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldProvider returns the old "provider" field's value of the PanAccount entity.
+// If the PanAccount object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *PanAccountMutation) OldProvider(ctx context.Context) (v string, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldProvider is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldProvider requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldProvider: %w", err)
+	}
+	return oldValue.Provider, nil
+}
+
+// ResetProvider resets all changes to the "provider" field.
+func (m *PanAccountMutation) ResetProvider() {
+	m.provider = nil
 }
 
 // SetAccessToken sets the "access_token" field.
@@ -10405,7 +10496,7 @@ func (m *PanAccountMutation) Type() string {
 // order to get all numeric fields that were incremented/decremented, call
 // AddedFields().
 func (m *PanAccountMutation) Fields() []string {
-	fields := make([]string, 0, 9)
+	fields := make([]string, 0, 10)
 	if m.created_at != nil {
 		fields = append(fields, panaccount.FieldCreatedAt)
 	}
@@ -10414,6 +10505,9 @@ func (m *PanAccountMutation) Fields() []string {
 	}
 	if m.account_id != nil {
 		fields = append(fields, panaccount.FieldAccountID)
+	}
+	if m.provider != nil {
+		fields = append(fields, panaccount.FieldProvider)
 	}
 	if m.access_token != nil {
 		fields = append(fields, panaccount.FieldAccessToken)
@@ -10447,6 +10541,8 @@ func (m *PanAccountMutation) Field(name string) (ent.Value, bool) {
 		return m.UpdatedAt()
 	case panaccount.FieldAccountID:
 		return m.AccountID()
+	case panaccount.FieldProvider:
+		return m.Provider()
 	case panaccount.FieldAccessToken:
 		return m.AccessToken()
 	case panaccount.FieldRefreshToken:
@@ -10474,6 +10570,8 @@ func (m *PanAccountMutation) OldField(ctx context.Context, name string) (ent.Val
 		return m.OldUpdatedAt(ctx)
 	case panaccount.FieldAccountID:
 		return m.OldAccountID(ctx)
+	case panaccount.FieldProvider:
+		return m.OldProvider(ctx)
 	case panaccount.FieldAccessToken:
 		return m.OldAccessToken(ctx)
 	case panaccount.FieldRefreshToken:
@@ -10515,6 +10613,13 @@ func (m *PanAccountMutation) SetField(name string, value ent.Value) error {
 			return fmt.Errorf("unexpected type %T for field %s", value, name)
 		}
 		m.SetAccountID(v)
+		return nil
+	case panaccount.FieldProvider:
+		v, ok := value.(string)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetProvider(v)
 		return nil
 	case panaccount.FieldAccessToken:
 		v, ok := value.(string)
@@ -10624,6 +10729,9 @@ func (m *PanAccountMutation) ResetField(name string) error {
 		return nil
 	case panaccount.FieldAccountID:
 		m.ResetAccountID()
+		return nil
+	case panaccount.FieldProvider:
+		m.ResetProvider()
 		return nil
 	case panaccount.FieldAccessToken:
 		m.ResetAccessToken()
@@ -14132,7 +14240,6 @@ type TagMutation struct {
 	provider      *string
 	source_id     *string
 	name          *string
-	name_zht      *string
 	category_id   *string
 	clearedFields map[string]struct{}
 	movies        map[int]struct{}
@@ -14421,55 +14528,6 @@ func (m *TagMutation) ResetName() {
 	m.name = nil
 }
 
-// SetNameZht sets the "name_zht" field.
-func (m *TagMutation) SetNameZht(s string) {
-	m.name_zht = &s
-}
-
-// NameZht returns the value of the "name_zht" field in the mutation.
-func (m *TagMutation) NameZht() (r string, exists bool) {
-	v := m.name_zht
-	if v == nil {
-		return
-	}
-	return *v, true
-}
-
-// OldNameZht returns the old "name_zht" field's value of the Tag entity.
-// If the Tag object wasn't provided to the builder, the object is fetched from the database.
-// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
-func (m *TagMutation) OldNameZht(ctx context.Context) (v *string, err error) {
-	if !m.op.Is(OpUpdateOne) {
-		return v, errors.New("OldNameZht is only allowed on UpdateOne operations")
-	}
-	if m.id == nil || m.oldValue == nil {
-		return v, errors.New("OldNameZht requires an ID field in the mutation")
-	}
-	oldValue, err := m.oldValue(ctx)
-	if err != nil {
-		return v, fmt.Errorf("querying old value for OldNameZht: %w", err)
-	}
-	return oldValue.NameZht, nil
-}
-
-// ClearNameZht clears the value of the "name_zht" field.
-func (m *TagMutation) ClearNameZht() {
-	m.name_zht = nil
-	m.clearedFields[tag.FieldNameZht] = struct{}{}
-}
-
-// NameZhtCleared returns if the "name_zht" field was cleared in this mutation.
-func (m *TagMutation) NameZhtCleared() bool {
-	_, ok := m.clearedFields[tag.FieldNameZht]
-	return ok
-}
-
-// ResetNameZht resets all changes to the "name_zht" field.
-func (m *TagMutation) ResetNameZht() {
-	m.name_zht = nil
-	delete(m.clearedFields, tag.FieldNameZht)
-}
-
 // SetCategoryID sets the "category_id" field.
 func (m *TagMutation) SetCategoryID(s string) {
 	m.category_id = &s
@@ -14594,7 +14652,7 @@ func (m *TagMutation) Type() string {
 // order to get all numeric fields that were incremented/decremented, call
 // AddedFields().
 func (m *TagMutation) Fields() []string {
-	fields := make([]string, 0, 7)
+	fields := make([]string, 0, 6)
 	if m.created_at != nil {
 		fields = append(fields, tag.FieldCreatedAt)
 	}
@@ -14609,9 +14667,6 @@ func (m *TagMutation) Fields() []string {
 	}
 	if m.name != nil {
 		fields = append(fields, tag.FieldName)
-	}
-	if m.name_zht != nil {
-		fields = append(fields, tag.FieldNameZht)
 	}
 	if m.category_id != nil {
 		fields = append(fields, tag.FieldCategoryID)
@@ -14634,8 +14689,6 @@ func (m *TagMutation) Field(name string) (ent.Value, bool) {
 		return m.SourceID()
 	case tag.FieldName:
 		return m.Name()
-	case tag.FieldNameZht:
-		return m.NameZht()
 	case tag.FieldCategoryID:
 		return m.CategoryID()
 	}
@@ -14657,8 +14710,6 @@ func (m *TagMutation) OldField(ctx context.Context, name string) (ent.Value, err
 		return m.OldSourceID(ctx)
 	case tag.FieldName:
 		return m.OldName(ctx)
-	case tag.FieldNameZht:
-		return m.OldNameZht(ctx)
 	case tag.FieldCategoryID:
 		return m.OldCategoryID(ctx)
 	}
@@ -14705,13 +14756,6 @@ func (m *TagMutation) SetField(name string, value ent.Value) error {
 		}
 		m.SetName(v)
 		return nil
-	case tag.FieldNameZht:
-		v, ok := value.(string)
-		if !ok {
-			return fmt.Errorf("unexpected type %T for field %s", value, name)
-		}
-		m.SetNameZht(v)
-		return nil
 	case tag.FieldCategoryID:
 		v, ok := value.(string)
 		if !ok {
@@ -14748,11 +14792,7 @@ func (m *TagMutation) AddField(name string, value ent.Value) error {
 // ClearedFields returns all nullable fields that were cleared during this
 // mutation.
 func (m *TagMutation) ClearedFields() []string {
-	var fields []string
-	if m.FieldCleared(tag.FieldNameZht) {
-		fields = append(fields, tag.FieldNameZht)
-	}
-	return fields
+	return nil
 }
 
 // FieldCleared returns a boolean indicating if a field with the given name was
@@ -14765,11 +14805,6 @@ func (m *TagMutation) FieldCleared(name string) bool {
 // ClearField clears the value of the field with the given name. It returns an
 // error if the field is not defined in the schema.
 func (m *TagMutation) ClearField(name string) error {
-	switch name {
-	case tag.FieldNameZht:
-		m.ClearNameZht()
-		return nil
-	}
 	return fmt.Errorf("unknown Tag nullable field %s", name)
 }
 
@@ -14791,9 +14826,6 @@ func (m *TagMutation) ResetField(name string) error {
 		return nil
 	case tag.FieldName:
 		m.ResetName()
-		return nil
-	case tag.FieldNameZht:
-		m.ResetNameZht()
 		return nil
 	case tag.FieldCategoryID:
 		m.ResetCategoryID()
