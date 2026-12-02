@@ -19,6 +19,7 @@ import (
 	"github.com/ppxb/miyabi/internal/ent"
 	"github.com/ppxb/miyabi/internal/ent/actor"
 	"github.com/ppxb/miyabi/internal/ent/actoralias"
+	"github.com/ppxb/miyabi/internal/ent/actorimage"
 	"github.com/ppxb/miyabi/internal/ent/actorprofile"
 	"github.com/ppxb/miyabi/internal/ent/subscription"
 	"github.com/ppxb/miyabi/internal/gfriends"
@@ -273,7 +274,7 @@ func TestPersistGFriendsPortraitsOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	for range 2 {
-		if err := svc.persistImages(ctx, pid, svc.imageRels(ctx, names)); err != nil {
+		if err := svc.seedGfriendsImages(ctx, pid, names); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -298,6 +299,12 @@ func TestPersistGFriendsPortraitsOnce(t *testing.T) {
 	}
 	if _, err := svc.Detail(ctx, pid+100); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("unknown profile: %v", err)
+	}
+	// With portraits already stored the seed must skip the gfriends index
+	// entirely; a nil client would panic if it looked them up again.
+	svc.gfriends = nil
+	if err := svc.seedGfriendsImages(ctx, pid, names); err != nil {
+		t.Fatalf("seed with stored portraits = %v", err)
 	}
 }
 
@@ -1548,6 +1555,10 @@ func TestEnrichMergesAliasCollision(t *testing.T) {
 	if !db.ActorAlias.Query().Where(actoralias.HasActorWith(actorprofile.ID(viewed.ID)), actoralias.NormalizedEQ("kannaseto")).ExistX(ctx) {
 		t.Fatal("old spelling alias missing")
 	}
+	// The shared spelling is deleted from the merged profile, not copied over.
+	if n := db.ActorAlias.Query().Where(actoralias.NormalizedEQ("瀬戸環奈")).CountX(ctx); n != 1 {
+		t.Fatalf("瀬戸環奈 aliases = %d, want 1", n)
+	}
 	if p := db.ActorProfile.GetX(ctx, viewed.ID); p.EnrichedAt == nil || p.Name != "瀬戸環奈" || p.MatchKey != "瀬戸環奈" {
 		t.Fatalf("surviving profile = %q/%q enriched=%v", p.Name, p.MatchKey, p.EnrichedAt != nil)
 	}
@@ -1838,7 +1849,7 @@ func TestReconcileIdentitiesBridgesSharedActorID(t *testing.T) {
 }
 
 // profileByNames resolves the survivor when the requested profile was merged
-// away between the initial load and the reload.
+// away while the request was in flight.
 func TestProfileByNamesFindsMergedProfile(t *testing.T) {
 	ctx := t.Context()
 	db := openDB(t)
@@ -2030,5 +2041,80 @@ func TestRebuildIdentitiesRollsBackOnCancelledContext(t *testing.T) {
 	}
 	if n := db.ActorAlias.Query().CountX(ctx); n != 1 {
 		t.Fatalf("aliases = %d, want the old alias", n)
+	}
+}
+
+// A warmed settings cache still reflects an update, and a fresh service reads
+// the persisted switches.
+func TestActorSettingsCacheRefresh(t *testing.T) {
+	ctx := t.Context()
+	db := openDB(t)
+	svc := New(db, nil, "", nil)
+	if _, err := svc.Settings(ctx); err != nil {
+		t.Fatal(err)
+	}
+	updated := []domain.SourceToggle{
+		{ID: "av-league", Enabled: false},
+		{ID: "minnano-av", Enabled: true},
+		{ID: "gfriends", Enabled: false},
+	}
+	if err := svc.UpdateSettings(ctx, updated); err != nil {
+		t.Fatal(err)
+	}
+	for name, service := range map[string]*Service{"updated": svc, "fresh": New(db, nil, "", nil)} {
+		settings, err := service.Settings(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(settings) != len(updated) {
+			t.Fatalf("%s settings = %+v", name, settings)
+		}
+		for i, item := range updated {
+			if settings[i] != item {
+				t.Fatalf("%s settings = %+v", name, settings)
+			}
+		}
+	}
+}
+
+// applyProfiles batches every provider's images into one write and keeps the
+// avatar-first, provider-ordered position sequence; repeating it adds nothing.
+func TestApplyProfilesBatchesImagesAndAliases(t *testing.T) {
+	ctx := t.Context()
+	db := openDB(t)
+	profile := db.ActorProfile.Create().SetMatchKey("x").SetName("X").SaveX(ctx)
+	svc := New(db, nil, "", nil)
+	found := []providerProfile{
+		{name: "alpha", profile: &Profile{Name: "X", Summary: "bio", Avatar: "a-avatar", Aliases: []string{"X Alias"}, Images: []string{"a1", "a2"}}},
+		{name: "beta", profile: &Profile{Avatar: "b-avatar", Images: []string{"b1"}}},
+	}
+	for round, wantAdded := range []int{2, 0} {
+		added, blocked, err := svc.applyProfiles(ctx, profile.ID, found)
+		if err != nil || blocked || added != wantAdded {
+			t.Fatalf("round %d: added=%d blocked=%v err=%v", round, added, blocked, err)
+		}
+	}
+	images := db.ActorImage.Query().
+		Where(actorimage.HasActorWith(actorprofile.ID(profile.ID))).
+		Order(ent.Asc(actorimage.FieldPosition)).
+		AllX(ctx)
+	want := []struct{ provider, url, role string }{
+		{"alpha", "a-avatar", "avatar"},
+		{"alpha", "a1", "gallery"},
+		{"alpha", "a2", "gallery"},
+		{"beta", "b-avatar", "avatar"},
+		{"beta", "b1", "gallery"},
+	}
+	if len(images) != len(want) {
+		t.Fatalf("images = %d, want %d", len(images), len(want))
+	}
+	for i, expected := range want {
+		got := images[i]
+		if got.Provider != expected.provider || got.URL != expected.url || got.Role != expected.role || got.Position != i {
+			t.Fatalf("image %d = %+v, want %+v at position %d", i, got, expected, i)
+		}
+	}
+	if n := db.ActorAlias.Query().Where(actoralias.HasActorWith(actorprofile.ID(profile.ID))).CountX(ctx); n != 2 {
+		t.Fatalf("aliases = %d, want 2", n)
 	}
 }

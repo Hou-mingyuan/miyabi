@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"math/rand/v2"
 	"path"
 	"slices"
@@ -73,10 +74,11 @@ func (s *Scanner) Run(ctx context.Context, job tasks.Job) error {
 	if payload.OfflineTaskID != 0 && (payload.TargetID == "" || payload.Code == "") {
 		return domain.E(domain.KindInvalid, "离线扫描缺少下载位置或 JavDB 影片信息", nil)
 	}
-	// Index reconciliation and the next jobs commit together. A restart after
-	// that commit only needs to finish this task, not enqueue the jobs again.
+	// The completion commit is durable once Stage is done; a restart only
+	// retries Emby removals whose cleanup failed after that commit.
+	run := scanRun{scanner: s, taskID: job.ID, payload: &payload}
 	if payload.Scan.Stage == "done" {
-		return nil
+		return run.drainRemovedExports(ctx)
 	}
 	sess, err := s.driveSvc.OpenSource(ctx, payload.Source)
 	if err != nil {
@@ -84,7 +86,7 @@ func (s *Scanner) Run(ctx context.Context, job tasks.Job) error {
 	}
 	source := sess.Source()
 	payload.Source = source
-	run := scanRun{scanner: s, session: sess, taskID: job.ID, payload: &payload}
+	run.session = sess
 	if payload.Scan.Stage == "reconciling" {
 		return run.reconcile(ctx)
 	}
@@ -140,31 +142,65 @@ func (r *scanRun) reconcile(ctx context.Context) error {
 		defer r.scanner.images.UnlockArtwork()
 	}
 	return r.scanner.exportMgr.WithConfig(func(expCfg export.Config) error {
-		finish := func() error {
-			if err := r.cleanupReassignedExports(ctx, expCfg); err != nil {
+		// Export repair, artwork checks and directory cleanup are long I/O.
+		// Keep them outside the drive commit lock so other accounts' writes and
+		// task claims do not wait behind this scan.
+		if err := r.cleanupReassignedExports(ctx, expCfg); err != nil {
+			return err
+		}
+		reusable, err := r.prepareReconcile(ctx, expCfg)
+		if err != nil {
+			return err
+		}
+		if err := r.withCommit(ctx, func(tx *ent.Tx) error {
+			return r.reconcileCleanupTx(ctx, tx)
+		}); err != nil {
+			return err
+		}
+		// Each page commits on its own, so a restart replans the remaining pages
+		// and reuses the jobs already created by earlier ones.
+		r.payload.ReusedTasks = nil
+		for after := 0; ; {
+			next := 0
+			if err := r.withCommit(ctx, func(tx *ent.Tx) error {
+				var err error
+				next, _, err = r.reconcileEnqueueTx(ctx, tx, reusable, after)
+				return err
+			}); err != nil {
 				return err
 			}
-			reusable, err := r.prepareReconcile(ctx, expCfg)
-			if err != nil {
-				return err
+			if next == 0 {
+				break
 			}
-			// Enqueue decisions must observe a consistent queue; every enqueue
-			// path takes this lock before opening its transaction.
-			if r.scanner.tasksSvc != nil {
-				if err := r.scanner.tasksSvc.Queue().Lock(ctx); err != nil {
-					return err
-				}
-				defer r.scanner.tasksSvc.Queue().Unlock()
-			}
-			return ent.WithTx(ctx, r.scanner.db, func(tx *ent.Tx) error {
-				return r.reconcileTx(ctx, tx, expCfg, reusable)
-			})
+			after = next
 		}
-		if r.session != nil {
-			return r.session.WithSource(ctx, finish)
+		if err := r.withCommit(ctx, func(tx *ent.Tx) error {
+			return r.reconcileFinishTx(ctx, tx, expCfg)
+		}); err != nil {
+			return err
 		}
-		return finish()
+		// Emby removals are durable in the payload until this succeeds.
+		return r.cleanupPendingExports(ctx, expCfg)
 	})
+}
+
+// withCommit bounds one database transaction. The source lock verifies the
+// mount and the queue lock keeps enqueue decisions consistent with other
+// writers; neither is held during export or cleanup I/O.
+func (r *scanRun) withCommit(ctx context.Context, fn func(*ent.Tx) error) error {
+	commit := func() error {
+		if r.scanner.tasksSvc != nil {
+			if err := r.scanner.tasksSvc.Queue().Lock(ctx); err != nil {
+				return err
+			}
+			defer r.scanner.tasksSvc.Queue().Unlock()
+		}
+		return ent.WithTx(ctx, r.scanner.db, fn)
+	}
+	if r.session != nil {
+		return r.session.WithSource(ctx, commit)
+	}
+	return commit()
 }
 
 func (r *scanRun) runTarget(ctx context.Context, isResume bool) error {
@@ -207,13 +243,26 @@ func (r *scanRun) runTarget(ctx context.Context, isResume bool) error {
 	return r.walk(ctx, Directory{ID: info.ID, Path: r.payload.TargetPath}, isResume)
 }
 
+// resumeDirectories decodes the directories left by an interrupted scan. An
+// unreadable checkpoint restarts the walk from the source root instead of
+// resuming a partially decoded list that would skip directories.
+func resumeDirectories(ctx context.Context, checkpoint string) []Directory {
+	if checkpoint == "" {
+		return nil
+	}
+	var directories []Directory
+	if err := json.Unmarshal([]byte(checkpoint), &directories); err != nil {
+		slog.WarnContext(ctx, "restarting scan from an unreadable checkpoint", "error", err)
+		return nil
+	}
+	return directories
+}
+
 func (r *scanRun) walk(ctx context.Context, start Directory, isResume bool) error {
 	r.seen = make(map[string]bool)
-	if r.payload.Checkpoint != "" {
-		_ = json.Unmarshal([]byte(r.payload.Checkpoint), &r.directories)
-		for _, d := range r.directories {
-			r.seen[d.ID] = true
-		}
+	r.directories = resumeDirectories(ctx, r.payload.Checkpoint)
+	for _, d := range r.directories {
+		r.seen[d.ID] = true
 	}
 	if len(r.directories) == 0 {
 		r.directories = []Directory{start}
@@ -221,10 +270,12 @@ func (r *scanRun) walk(ctx context.Context, start Directory, isResume bool) erro
 	}
 	r.codes = make(map[string]bool)
 	if isResume {
-		if existing, err := r.scanner.db.Movie.Query().Where(movie.HasFilesWith(file.ScanIDEQ(r.payload.ScanID))).Select(movie.FieldCode).Strings(ctx); err == nil {
-			for _, code := range existing {
-				r.codes[code] = true
-			}
+		existing, err := r.scanner.db.Movie.Query().Where(movie.HasFilesWith(file.ScanIDEQ(r.payload.ScanID))).Select(movie.FieldCode).Strings(ctx)
+		if err != nil {
+			return fmt.Errorf("load indexed movie codes: %w", err)
+		}
+		for _, code := range existing {
+			r.codes[code] = true
 		}
 	}
 	for next := 0; next < len(r.directories); next++ {
