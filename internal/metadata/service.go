@@ -105,23 +105,10 @@ func (s *Service) UpdateSettings(ctx context.Context, settings []domain.SourceTo
 // merges the collected results in source order. No source is privileged; a
 // network failure never permits a weaker identity.
 func (s *Service) Resolve(ctx context.Context, ref domain.MovieRef) (domain.MovieMetadata, error) {
-	return s.resolve(ctx, ref, nil)
+	return s.resolve(ctx, ref)
 }
 
-// ResolveExcept behaves like Resolve but skips the given source IDs, letting a
-// caller resolve detail without a particular provider (for example JavDB).
-func (s *Service) ResolveExcept(ctx context.Context, ref domain.MovieRef, excluded ...string) (domain.MovieMetadata, error) {
-	var skip map[string]bool
-	if len(excluded) > 0 {
-		skip = make(map[string]bool, len(excluded))
-		for _, id := range excluded {
-			skip[id] = true
-		}
-	}
-	return s.resolve(ctx, ref, skip)
-}
-
-func (s *Service) resolve(ctx context.Context, ref domain.MovieRef, skip map[string]bool) (domain.MovieMetadata, error) {
+func (s *Service) resolve(ctx context.Context, ref domain.MovieRef) (domain.MovieMetadata, error) {
 	settings := s.Settings()
 	var failures []error
 	var failedSources []string
@@ -131,16 +118,16 @@ func (s *Service) resolve(ctx context.Context, ref domain.MovieRef, skip map[str
 	// supplemental outage still leaves the scrape retryable.
 	authoritative := false
 	for _, setting := range settings {
-		if setting.Enabled && !skip[setting.ID] && s.authoritative(setting.ID) {
+		if setting.Enabled && s.authoritative(setting.ID) {
 			authoritative = true
 			break
 		}
 	}
 	for _, layer := range codeid.Layers(ref.Code) {
 		// Query every enabled source for this layer concurrently, then merge the
-		// collected results in source order. Waiting for all sources keeps latency
-		// near the slowest single source instead of summing them; fetch already
-		// bounds concurrency via singleflight + a capacity semaphore.
+		// collected results in source order. Authoritative sources always finish;
+		// best-effort supplemental sources are abandoned once the fields the
+		// detail page needs are already present.
 		prefetched := s.prefetchLayer(ctx, layer, ref.Refresh)
 		type outcome struct {
 			id     string
@@ -149,31 +136,73 @@ func (s *Service) resolve(ctx context.Context, ref domain.MovieRef, skip map[str
 			used   bool
 		}
 		outcomes := make([]outcome, len(settings))
-		var wg sync.WaitGroup
+		finished := make([]bool, len(settings))
+		completed := make(chan int, len(settings))
+		workCtx, cancelWork := context.WithCancel(ctx)
+		active := 0
+		remainingAuthoritative := 0
 		for i, setting := range settings {
-			if !setting.Enabled || skip[setting.ID] {
+			if !setting.Enabled {
 				continue
 			}
 			source := s.sources[setting.ID]
 			if source == nil {
 				continue
 			}
+			active++
+			if s.authoritative(setting.ID) {
+				remainingAuthoritative++
+			}
 			outcomes[i] = outcome{id: setting.ID, used: true}
-			wg.Add(1)
 			go func(index int, source Source) {
-				defer wg.Done()
-				result, err := s.resolveLayer(ctx, source, ref, layer, prefetched)
+				result, err := s.resolveLayer(workCtx, source, ref, layer, prefetched)
 				outcomes[index].result = result
 				outcomes[index].err = err
+				completed <- index
 			}(i, source)
 		}
-		wg.Wait()
+		collect := func() domain.MovieMetadata {
+			var results []domain.MovieMetadata
+			for index, item := range outcomes {
+				if !finished[index] || !item.used || item.err != nil || item.result.Detail.Code == "" {
+					continue
+				}
+				results = append(results, item.result)
+			}
+			if len(results) == 0 {
+				return domain.MovieMetadata{}
+			}
+			return merge(results, s.plotFallback)
+		}
+		abandoned := false
+		for finishedCount := 0; finishedCount < active; finishedCount++ {
+			select {
+			case <-ctx.Done():
+				cancelWork()
+				return domain.MovieMetadata{}, ctx.Err()
+			case index := <-completed:
+				finished[index] = true
+				if s.authoritative(outcomes[index].id) {
+					remainingAuthoritative--
+				}
+				if !abandoned && !ref.Refresh && authoritative && active > 0 && remainingAuthoritative == 0 &&
+					metadataFieldsComplete(collect().Detail) {
+					abandoned = true
+					cancelWork()
+				}
+			}
+		}
+		cancelWork()
 		var results []domain.MovieMetadata
 		var confirmedCode string
 		var femaleCast []string
 		layerFailure := false
 		for _, item := range outcomes {
 			if !item.used {
+				continue
+			}
+			if abandoned && !s.authoritative(item.id) && item.err != nil {
+				// The source was cancelled after authoritative data was complete.
 				continue
 			}
 			if item.err != nil {
@@ -240,6 +269,19 @@ func (s *Service) resolve(ctx context.Context, ref domain.MovieRef, skip map[str
 		return domain.MovieMetadata{}, domain.E(domain.KindUpstream, message, errors.Join(supplementalFailures...))
 	}
 	return domain.MovieMetadata{}, domain.E(domain.KindNotFound, "已启用的来源未找到可确认的影片资料", ErrNotFound)
+}
+
+// metadataFieldsComplete reports whether the detail page's non-optional fields
+// are present. Magnet links are owned by the independent magnet endpoint and
+// are never cancelled by this fast path. Release date, duration, rating, maker,
+// series, director and plot are desirable but must not hold a slow source open.
+func metadataFieldsComplete(detail domain.MovieDetail) bool {
+	return detail.Code != "" &&
+		detail.Title != "" &&
+		detail.Cover != "" &&
+		len(detail.Actors) > 0 &&
+		len(detail.Tags) > 0 &&
+		len(detail.PreviewImages) > 0
 }
 
 // confirmedActors keeps only actors named in the confirmed avwho cast. Matching

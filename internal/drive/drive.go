@@ -10,17 +10,20 @@ import (
 	"github.com/ppxb/miyabi/internal/ent"
 	"github.com/ppxb/miyabi/internal/guangya"
 	"github.com/ppxb/miyabi/internal/pan"
+	"github.com/ppxb/miyabi/internal/pikpak"
 	"github.com/ppxb/miyabi/internal/syncx"
 	"golang.org/x/sync/singleflight"
 )
 
 const (
-	// Provider115 and ProviderGuangya identify the storage backend of an account.
+	// Provider115, ProviderGuangya, and ProviderPikPak identify the storage
+	// backend of an account.
 	Provider115     = "115"
 	ProviderGuangya = "guangya"
+	ProviderPikPak  = "pikpak"
 )
 
-// Client abstracts the upstream 115 API calls.
+// Client abstracts the upstream pan API calls shared by storage providers.
 type Client interface {
 	Close()
 	Account(context.Context, string) (pan.Account, error)
@@ -58,13 +61,14 @@ func (r mountRecord) source() domain.LibrarySource {
 	}
 }
 
-// Drive coordinates the registry of 115 accounts and their mounts. Every account
+// Drive coordinates the registry of storage accounts and their mounts. Every account
 // is independent; there is no primary account.
 type Drive struct {
 	database  *ent.Client
 	client    Client
 	providers map[string]Client
 	guangya   *guangya.Client
+	pikpak    *pikpak.Client
 
 	mu     sync.Mutex
 	commit syncx.ContextLock
@@ -73,8 +77,10 @@ type Drive struct {
 
 	login         qrLogin
 	guangyaLogin  guangyaLogin
+	pikpakLogin   pikpakLogin
 	mountListener MountListener
 	media         mediaResolver
+	exportDir     func() string
 
 	// Account profiles come from the provider; reuse them and invalidate when
 	// the stored account or mount changes.
@@ -87,29 +93,34 @@ type Drive struct {
 	// in-flight sessions; account data itself lives in PanAccount rows.
 	accountCredVersions map[string]uint64
 	accountAuthVersions map[string]uint64
+	mountVersion        uint64
+	mountsCache         *mountsSnapshot
 	accountRefresh      singleflight.Group
 	refreshStop         chan struct{}
 }
 
 func New(ctx context.Context, db *ent.Client) (*Drive, error) {
 	gy := guangya.New()
+	pk := pikpak.New()
 	return newDrive(ctx, db, map[string]Client{
 		Provider115:     pan.New(),
 		ProviderGuangya: gy,
-	}, gy)
+		ProviderPikPak:  pk,
+	}, gy, pk)
 }
 
 // NewWithClient keeps the 115-only constructor used by tests.
 func NewWithClient(ctx context.Context, db *ent.Client, client Client) (*Drive, error) {
-	return newDrive(ctx, db, map[string]Client{Provider115: client}, nil)
+	return newDrive(ctx, db, map[string]Client{Provider115: client}, nil, nil)
 }
 
-func newDrive(_ context.Context, db *ent.Client, providers map[string]Client, gy *guangya.Client) (*Drive, error) {
+func newDrive(_ context.Context, db *ent.Client, providers map[string]Client, gy *guangya.Client, pk *pikpak.Client) (*Drive, error) {
 	d := &Drive{
 		database:            db,
 		client:              providers[Provider115],
 		providers:           providers,
 		guangya:             gy,
+		pikpak:              pk,
 		refreshStop:         make(chan struct{}),
 		accountCredVersions: make(map[string]uint64),
 		accountAuthVersions: make(map[string]uint64),
@@ -118,6 +129,7 @@ func newDrive(_ context.Context, db *ent.Client, providers map[string]Client, gy
 	}
 	d.login.drive = d
 	d.guangyaLogin.drive = d
+	d.pikpakLogin.drive = d
 	return d, nil
 }
 
@@ -127,6 +139,11 @@ func (d *Drive) providerClient(provider string) (Client, bool) {
 	}
 	client, ok := d.providers[provider]
 	return client, ok
+}
+
+// SetExportDir configures the live Emby export directory used for cleanup.
+func (d *Drive) SetExportDir(dir func() string) {
+	d.exportDir = dir
 }
 
 func (d *Drive) Close() {
@@ -145,6 +162,9 @@ func (d *Drive) Close() {
 	}
 	if d.guangya != nil && Client(d.guangya) != d.client {
 		d.guangya.Close()
+	}
+	if d.pikpak != nil {
+		d.pikpak.Close()
 	}
 }
 
@@ -192,19 +212,15 @@ func (d *Drive) OpenMediaFor(ctx context.Context, accountID, method, address str
 	if err != nil {
 		return nil, err
 	}
-	client, ok := d.providerClient(record.Provider)
+	return d.OpenMediaByProvider(ctx, record.Provider, method, address, headers)
+}
+
+// OpenMediaByProvider streams media through a provider resolved by the caller.
+// Playback sessions use it after caching the provider from their source.
+func (d *Drive) OpenMediaByProvider(ctx context.Context, provider, method, address string, headers http.Header) (*http.Response, error) {
+	client, ok := d.providerClient(provider)
 	if !ok {
 		return nil, domain.E(domain.KindInvalid, "存储账号的来源不受支持", nil)
 	}
 	return client.OpenMedia(ctx, method, address, headers)
-}
-
-// Source returns one mounted account's library source (the first by account id).
-// It is a display/test convenience; no account is privileged.
-func (d *Drive) Source() *domain.LibrarySource {
-	mounts, err := d.Mounts(context.Background())
-	if err != nil || len(mounts) == 0 {
-		return nil
-	}
-	return &mounts[0]
 }

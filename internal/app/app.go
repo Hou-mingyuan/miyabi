@@ -26,6 +26,7 @@ import (
 	mediaimage "github.com/ppxb/miyabi/internal/image"
 	"github.com/ppxb/miyabi/internal/javbus"
 	"github.com/ppxb/miyabi/internal/library"
+	"github.com/ppxb/miyabi/internal/library/scan"
 	"github.com/ppxb/miyabi/internal/library/scrape"
 	"github.com/ppxb/miyabi/internal/maintenance"
 	"github.com/ppxb/miyabi/internal/metadata"
@@ -76,8 +77,9 @@ type App struct {
 
 // New initializes all services, database connections, and registers task handlers.
 // cfg must be initialized by config.Load or supplied with explicit configuration.
-func New(cfg *config.Config, logger *slog.Logger) (_ *App, err error) {
-	ctx := context.Background()
+// ctx covers startup work such as migrations and the actor backfills, so
+// cancelling it aborts a slow startup instead of blocking process exit.
+func New(ctx context.Context, cfg *config.Config, logger *slog.Logger) (_ *App, err error) {
 	var cleanup []func()
 	defer func() {
 		if err != nil {
@@ -105,7 +107,7 @@ func New(cfg *config.Config, logger *slog.Logger) (_ *App, err error) {
 		return nil, fmt.Errorf("initialize drive service: %w", err)
 	}
 	cleanup = append(cleanup, driveSvc.Close)
-	sourceSvc := source.New(store.Client, driveSvc)
+	sourceSvc := source.New(store.Client, driveSvc, logger)
 
 	images, err := mediaimage.NewCache(cfg.DataDir)
 	if err != nil {
@@ -115,12 +117,19 @@ func New(cfg *config.Config, logger *slog.Logger) (_ *App, err error) {
 	exportMgr := export.NewManager(export.Config{
 		EmbyDir: cfg.EmbyDir, PublicURL: cfg.PublicURL, STRMToken: cfg.STRMToken,
 	})
+	driveSvc.SetExportDir(func() string { return exportMgr.Config().EmbyDir })
 	playSvc := playback.New(store.Client, driveSvc, 8*time.Hour, sourceSvc.LocalRoots)
 	libSvc := library.New(store.Client, driveSvc, taskSvc, images, library.Options{
 		ExportManager: exportMgr,
 		Sources:       sourceSvc.LibrarySources,
 		LocalSources:  sourceSvc.LocalTargets,
+		// Cloud-provider risk control is account-wide; pause the scan between
+		// directory pages without slowing normal browsing or playback.
+		Pacing: scan.NewCooldownPacing(100, time.Minute, 3*time.Minute),
 	})
+	// Saving sources queues an incremental scan from the source service, which
+	// is constructed first because the library reads its source list.
+	sourceSvc.SetSyncScheduler(libSvc)
 	javbusClient, err := javbus.New(javbus.Options{Proxy: networkSvc.ProxyManager()})
 	if err != nil {
 		return nil, err
@@ -180,6 +189,10 @@ func New(cfg *config.Config, logger *slog.Logger) (_ *App, err error) {
 		return nil, err
 	}
 	cleanup = append(cleanup, metadataSvc.Close)
+	// Discover details compose multi-source metadata with catalogue data and
+	// local recommendations; metadata is built after the catalogue because its
+	// JavDB provider consumes catalogue magnets.
+	catalogueSvc.SetMetadataResolver(metadataSvc)
 
 	offlineSvc := offline.New(store.Client, catalogueSvc, driveSvc, taskSvc, libSvc, metadataSvc, offlineSubmitTimeout)
 	gfriendsClient := gfriends.New(cfg.DataDir, &http.Client{
@@ -297,8 +310,8 @@ func New(cfg *config.Config, logger *slog.Logger) (_ *App, err error) {
 
 // start runs the startup side effects that New deliberately leaves out: the
 // account token refresh loop, the startup scans and the STRM rewrite. Sources
-// only get an incremental sync: new files are still discovered, but existing
-// movies are not all re-scraped on every start.
+// get a catalog sync: the root listing discovers new folders, while already
+// indexed movies are not re-listed or re-scraped on every start.
 func (a *App) start(ctx context.Context) {
 	a.driveSvc.StartAccountRefresh(ctx)
 	if err := a.library.ScheduleLocalScan(ctx); err != nil {
@@ -312,11 +325,21 @@ func (a *App) start(ctx context.Context) {
 	}
 }
 
-// Run runs the startup side effects, starts the task pools, the periodic
-// workers and the HTTP server, then blocks until ctx is cancelled or one of
-// them fails. Every exit path shuts the server down gracefully and waits for
-// the workers before returning.
+// Run binds the listening socket first, then runs the startup side effects,
+// starts the task pools, the periodic workers and the HTTP server, and blocks
+// until ctx is cancelled or one of them fails. Binding before the side effects
+// means a port conflict exits immediately instead of after scans and syncs
+// have already been queued. Every exit path shuts the server down gracefully
+// and waits for the workers before returning.
 func (a *App) Run(ctx context.Context) error {
+	listener, err := net.Listen("tcp", a.cfg.Listen)
+	if err != nil {
+		return fmt.Errorf("listen on %s: %w", a.cfg.Listen, err)
+	}
+	// Serve stops closing the listener once shutdown begins, so close it on
+	// every path, including a shutdown that races ahead of Serve.
+	defer listener.Close()
+
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	a.server.BaseContext = func(net.Listener) context.Context { return ctx }
@@ -359,7 +382,7 @@ func (a *App) Run(ctx context.Context) error {
 	serverError := make(chan error, 1)
 	go func() {
 		a.logger.Info("HTTP server started", "address", a.cfg.Listen)
-		serverError <- a.server.ListenAndServe()
+		serverError <- a.server.Serve(listener)
 	}()
 
 	var runError error

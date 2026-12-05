@@ -2,6 +2,8 @@ package catalogue
 
 import (
 	"context"
+	"log/slog"
+	"strings"
 
 	"github.com/ppxb/miyabi/internal/codeid"
 	"github.com/ppxb/miyabi/internal/domain"
@@ -14,6 +16,81 @@ import (
 )
 
 const recommendationLimit = 12
+
+// MetadataResolver supplies multi-source metadata for code-based details.
+type MetadataResolver interface {
+	Resolve(context.Context, domain.MovieRef) (domain.MovieMetadata, error)
+}
+
+// SetMetadataResolver wires the metadata layer used by DetailWithRecommendations.
+// It must be called during startup, before requests are served.
+func (service *Service) SetMetadataResolver(resolver MetadataResolver) {
+	service.metadata = resolver
+}
+
+// DetailWithRecommendations resolves a discover detail. A valid code is resolved
+// from all enabled metadata sources, including JavDB; otherwise the JavDB
+// catalogue entry is used. Recommendations always come from already-indexed
+// local data, never from a source's suggestion lists.
+func (service *Service) DetailWithRecommendations(ctx context.Context, id, code string) (MovieDetail, error) {
+	code = codeid.Normalize(code)
+	if code == "" {
+		code = codeid.Normalize(id)
+	}
+	if code == "" || !codeid.Valid(code) {
+		return service.MovieDetail(ctx, id)
+	}
+	if service.metadata == nil {
+		return MovieDetail{}, domain.E(domain.KindUnexpected, "metadata resolver is not configured", nil)
+	}
+	meta, err := service.metadata.Resolve(ctx, domain.MovieRef{Code: code, JavdbID: service.javdbIDForDetail(ctx, id, code)})
+	if err != nil {
+		return MovieDetail{}, err
+	}
+	detail := ProjectMetadataDetail(meta)
+	if actors, related, ok := service.deriveRecommendations(ctx, meta); ok {
+		detail.ActorMovies = actors
+		detail.RelatedMovies = related
+	}
+	return detail, nil
+}
+
+// javdbIDForDetail prefers the id from a JavDB catalogue card, then the id
+// persisted in the local library metadata. JavDB detail pages are id-only;
+// searching for a code is no longer available anonymously.
+func (service *Service) javdbIDForDetail(ctx context.Context, id, code string) string {
+	if id = strings.TrimSpace(id); id != "" && !codeid.IsFormatEquivalent(id, code) {
+		return id
+	}
+	if service.database != nil {
+		record, err := service.database.Movie.Query().Where(movie.CodeEQ(code)).Only(ctx)
+		if err == nil && record.Metadata != nil {
+			return record.Metadata.SourceID(domain.MagnetSourceJavDB)
+		}
+	}
+	return ""
+}
+
+// AttachRecommendations fills a saved-library detail with recommendations
+// derived from its metadata. It is best-effort: query errors leave the existing
+// lists unchanged.
+func (service *Service) AttachRecommendations(ctx context.Context, meta domain.MovieMetadata, detail *domain.MovieDetail) {
+	actors, related, ok := service.deriveRecommendations(ctx, meta)
+	if !ok {
+		return
+	}
+	detail.ActorMovies = actors
+	detail.RelatedMovies = related
+}
+
+func (service *Service) deriveRecommendations(ctx context.Context, meta domain.MovieMetadata) ([]domain.MovieReference, []domain.MovieReference, bool) {
+	actors, related, err := service.LocalRecommendations(ctx, meta)
+	if err != nil {
+		slog.WarnContext(ctx, "derive local recommendations", "error", err)
+		return nil, nil, false
+	}
+	return actors, related, true
+}
 
 // LocalRecommendations derives the detail-page recommendation lists from data
 // already indexed locally. It matches the movie's own metadata (actors, series,

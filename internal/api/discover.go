@@ -16,9 +16,9 @@ type CatalogueManager interface {
 	MovieDetail(context.Context, string) (catalogue.MovieDetail, error)
 	MovieStates(context.Context, []catalogue.MovieIdentity) ([]catalogue.MovieStateItem, error)
 	MagnetsByCode(ctx context.Context, code, javdbID string) ([]catalogue.Magnet, error)
-	Tags(context.Context, domain.Zone) ([]domain.TagCategory, error)
 	Media(context.Context, string) (domain.Media, error)
-	LocalRecommendations(context.Context, domain.MovieMetadata) ([]domain.MovieReference, []domain.MovieReference, error)
+	DetailWithRecommendations(context.Context, string, string) (catalogue.MovieDetail, error)
+	AttachRecommendations(context.Context, domain.MovieMetadata, *domain.MovieDetail)
 	MagnetSourceSettings() []domain.SourceToggle
 	UpdateMagnetSourceSettings(context.Context, []domain.SourceToggle) error
 }
@@ -45,10 +45,6 @@ type discoverBrowseQuery struct {
 	Order      string   `form:"order,default=desc" binding:"oneof=asc desc"`
 	Page       int      `form:"page,default=1" binding:"min=1"`
 	Limit      int      `form:"limit,default=20" binding:"min=1,max=100"`
-}
-
-type discoverTagsQuery struct {
-	Zone string `form:"zone,default=censored" binding:"oneof=censored uncensored western fc2 anime"`
 }
 
 type movieURI struct {
@@ -119,10 +115,11 @@ func trimBrowseMovies(movies []catalogue.Movie) {
 }
 
 type discoverMovieQuery struct {
-	Code string `form:"code" binding:"omitempty,max=200"`
+	Code    string `form:"code" binding:"omitempty,max=200"`
+	JavdbID string `form:"javdb_id" binding:"omitempty,max=64"`
 }
 
-func discoverMovieHandler(discover CatalogueManager, metadata MetadataManager) gin.HandlerFunc {
+func discoverMovieHandler(discover CatalogueManager) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		uri, ok := bindURI[movieURI](c)
 		if !ok {
@@ -132,44 +129,12 @@ func discoverMovieHandler(discover CatalogueManager, metadata MetadataManager) g
 		if !ok {
 			return
 		}
-		// The discover identity is the normalized code. Detail resolves from the
-		// multi-source metadata layer with JavDB excluded, using the explicit
-		// code when supplied and falling back to the path id otherwise.
-		code := codeid.Normalize(query.Code)
-		if code == "" {
-			code = codeid.Normalize(uri.ID)
+		detailID := uri.ID
+		if query.JavdbID != "" {
+			detailID = query.JavdbID
 		}
-		if code != "" && codeid.Valid(code) {
-			meta, err := metadata.ResolveExcept(c.Request.Context(), domain.MovieRef{Code: code}, "javdb")
-			if err != nil {
-				respond(c, nil, err)
-				return
-			}
-			detail := catalogue.ProjectMetadataDetail(meta)
-			// Recommendations come solely from already-indexed data, matched by
-			// this movie's metadata; never from the source's suggestion lists.
-			if actors, related, recErr := discover.LocalRecommendations(c.Request.Context(), meta); recErr != nil {
-				c.Error(recErr)
-			} else {
-				detail.ActorMovies = actors
-				detail.RelatedMovies = related
-			}
-			respond(c, detail, nil)
-			return
-		}
-		movie, err := discover.MovieDetail(c.Request.Context(), uri.ID)
-		respond(c, movie, err)
-	}
-}
-
-func discoverTagsHandler(discover CatalogueManager) gin.HandlerFunc {
-	return func(c *gin.Context) {
-		query, ok := bindQuery[discoverTagsQuery](c)
-		if !ok {
-			return
-		}
-		categories, err := discover.Tags(c.Request.Context(), domain.Zone(query.Zone))
-		respond(c, categories, err)
+		detail, err := discover.DetailWithRecommendations(c.Request.Context(), detailID, query.Code)
+		respond(c, detail, err)
 	}
 }
 
@@ -209,29 +174,13 @@ func imageHandler(discover MediaFetcher, images *mediaimage.Cache) gin.HandlerFu
 		if !ok {
 			return
 		}
-		var key string
-		if query.Width > 0 {
-			key = mediaimage.ThumbnailKey(query.URL, query.Width)
-			if body, err := images.Read(key); err == nil {
-				c.Header("Cache-Control", "public, max-age=86400")
-				c.Data(http.StatusOK, "image/jpeg", body)
-				return
-			}
-		}
-		media, err := discover.Media(c.Request.Context(), query.URL)
+		media, err := images.Thumbnail(c.Request.Context(), query.URL, query.Width, discover.Media)
 		if err != nil {
 			c.Error(err)
 			return
 		}
-		contentType := media.ContentType
-		if query.Width > 0 {
-			if body, resized := mediaimage.Thumbnail(media.Body, query.Width); resized {
-				media.Body, contentType = body, "image/jpeg"
-				_ = images.Write(key, body)
-			}
-		}
 		c.Header("Cache-Control", "public, max-age=86400")
-		c.Data(http.StatusOK, contentType, media.Body)
+		c.Data(http.StatusOK, media.ContentType, media.Body)
 	}
 }
 

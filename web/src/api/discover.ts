@@ -1,4 +1,4 @@
-import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query'
+import { keepPreviousData, queryOptions, useQuery, useQueryClient } from '@tanstack/react-query'
 
 import { apiGet } from './client'
 import { discoverKeys, findCachedJavdbID, findCachedMovieCard } from './movie-detail-cache'
@@ -93,12 +93,6 @@ export type DiscoverMagnet = {
   inferred?: boolean
 }
 
-export type TagCategory = {
-  id: string
-  name: string
-  tags: NamedEntity[]
-}
-
 export type BrowseMoviesParams = {
   zone?: Zone
   entityType?: EntityType
@@ -113,8 +107,8 @@ export type BrowseMoviesParams = {
   limit?: number
 }
 
-export function useDiscoverMovies(params: BrowseMoviesParams) {
-  return useQuery({
+export function discoverMoviesOptions(params: BrowseMoviesParams) {
+  return queryOptions({
     queryKey: discoverKeys.movies(params),
     placeholderData: keepPreviousData,
     // Matches the server's one-minute list cache: revisiting a page or tab
@@ -141,14 +135,18 @@ export function useDiscoverMovies(params: BrowseMoviesParams) {
   })
 }
 
-export function useDiscoverMovie(id: string, code?: string) {
+export function useDiscoverMovies(params: BrowseMoviesParams) {
+  return useQuery(discoverMoviesOptions(params))
+}
+
+export function useDiscoverMovie(id: string, code?: string, javdbId?: string) {
   const queryClient = useQueryClient()
   const query = useQuery({
-    queryKey: discoverKeys.movie(id),
+    queryKey: discoverKeys.movie(id, javdbId),
     queryFn: ({ signal }) =>
       apiGet<DiscoverMovieDetail>(
         `/api/discover/movies/${encodeURIComponent(id)}`,
-        code ? { code } : undefined,
+        code || javdbId ? { code, javdb_id: javdbId } : undefined,
         signal
       ),
     staleTime: 5 * 60_000,
@@ -186,13 +184,5 @@ export function useDiscoverMagnets(id: string, code?: string, knownJavdbID?: str
       ),
     staleTime: 60_000,
     enabled: Boolean(code)
-  })
-}
-
-export function useDiscoverTags(zone: Zone) {
-  return useQuery({
-    queryKey: discoverKeys.tags(zone),
-    queryFn: ({ signal }) => apiGet<TagCategory[]>('/api/discover/tags', { zone }, signal),
-    staleTime: 24 * 60 * 60_000
   })
 }

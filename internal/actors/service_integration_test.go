@@ -95,8 +95,8 @@ func TestLinkProfilesGroupsSpellingsIntoCatalog(t *testing.T) {
 	if n := db.ActorProfile.Query().CountX(ctx); n != 2 {
 		t.Fatalf("profiles = %d, want 2", n)
 	}
-	if n := db.ActorAlias.Query().CountX(ctx); n != 3 {
-		t.Fatalf("aliases = %d, want 3", n)
+	if n := db.ActorAlias.Query().CountX(ctx); n != 2 {
+		t.Fatalf("aliases = %d, want 2", n)
 	}
 	if p1, p2 := pidOf(t, db, a1.ID), pidOf(t, db, a2.ID); p1 == 0 || p1 != p2 {
 		t.Fatalf("spellings not on one profile: %d, %d", p1, p2)
@@ -338,6 +338,25 @@ func (p *countingProvider) Lookup(context.Context, string) (*Profile, error) {
 		return nil, p.err
 	}
 	return &Profile{Birthday: "2000-01-01"}, nil
+}
+
+// A profile whose only alias duplicates its display name must still return an
+// empty alias array; nil would serialize as JSON null and break the detail page.
+func TestDetailReturnsEmptyAliasesForDuplicateName(t *testing.T) {
+	ctx := t.Context()
+	db := openDB(t)
+	a := db.Actor.Create().SetProvider("fanza").SetSourceID("x1").SetName("Himari").SaveX(ctx)
+	db.Movie.Create().SetCode("TEST-001").AddActors(a).SaveX(ctx)
+	link(t, db, a)
+	pid := pidOf(t, db, a.ID)
+
+	detail, err := New(db, nil, "", nil).Detail(ctx, pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if detail.Aliases == nil || len(detail.Aliases) != 0 {
+		t.Fatalf("aliases = %#v, want non-nil empty slice", detail.Aliases)
+	}
 }
 
 // The detail page reads stored data only; it never waits on a provider.
