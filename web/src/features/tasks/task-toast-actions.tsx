@@ -29,6 +29,7 @@ export function TaskToastActions({
                 type="button"
                 variant="ghost"
                 size="icon-sm"
+                aria-label="取消任务"
                 disabled={cancel.isPending}
                 onClick={() => cancel.mutate(cancelTaskID)}
               />
@@ -47,7 +48,8 @@ export function TaskToastActions({
           disabled={retry.isPending}
           onClick={() => retry.mutate(retryTaskID)}
         >
-          {retry.isPending ? '提交中…' : '重试'}
+          {retry.isPending ? <Spinner data-icon="inline-start" /> : null}
+          重试
         </Button>
       )}
       <Tooltip>
@@ -57,6 +59,7 @@ export function TaskToastActions({
               type="button"
               variant="ghost"
               size="icon-sm"
+              aria-label="关闭通知"
               onClick={() => toast.dismiss(id)}
             />
           }

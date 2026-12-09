@@ -1,12 +1,16 @@
+import { Link } from '@tanstack/react-router'
+
 import { SUBSCRIPTION_PAGE_SIZE, useActorFeed, useSubscriptions } from '@/api/subscriptions'
 import { AppPage } from '@/components/app-page'
 import { EmptyState } from '@/components/empty-state'
-import { ErrorState } from '@/components/error-state'
+import { ErrorState, InlineError } from '@/components/error-state'
 import { ListPagination } from '@/components/list-pagination'
 import { MovieGridLayout } from '@/components/movie/movie-grid-layout'
 import { MovieGridSkeleton } from '@/components/movie/movie-grid-skeleton'
 import { PageHeader } from '@/components/page-header'
+import { Button } from '@/components/ui/button'
 import { Skeleton } from '@/components/ui/skeleton'
+import { totalPages } from '@/lib/pagination'
 import { DiscoverMovieCard } from '@/features/discover/movie-card'
 import { ActorStrip } from './actor-strip'
 
@@ -26,6 +30,8 @@ export function SubscriptionsPage({
   const page = search.page ?? 1
   const actors = useSubscriptions('actor', 1, ACTOR_LIMIT)
   const feed = useActorFeed(selectedID, page)
+  const feedItems = feed.data?.items ?? []
+  const pageCount = totalPages(feed.data?.total, feed.data?.limit ?? SUBSCRIPTION_PAGE_SIZE)
 
   return (
     <AppPage>
@@ -37,13 +43,18 @@ export function SubscriptionsPage({
           ))}
         </div>
       ) : actors.isError ? (
-        <ErrorState
-          message="关注的演员加载失败"
-          onRetry={() => void actors.refetch()}
-          retrying={actors.isFetching}
-        />
+        <InlineError onRetry={() => void actors.refetch()} retrying={actors.isFetching}>
+          关注的演员加载失败
+        </InlineError>
       ) : actors.data.length === 0 ? (
-        <EmptyState title="还没有关注演员，在「演员」详情页进行关注" />
+        <EmptyState
+          title="还没有关注演员，在「演员」详情页进行关注"
+          actions={
+            <Button variant="outline" size="sm" nativeButton={false} render={<Link to="/actors" />}>
+              去演员页
+            </Button>
+          }
+        />
       ) : (
         <>
           <ActorStrip
@@ -52,40 +63,49 @@ export function SubscriptionsPage({
             onSelect={id => onSearchChange({ actorID: id ?? undefined })}
           />
           {feed.isPending ? (
-            <MovieGridSkeleton />
-          ) : feed.isError ? (
+            <MovieGridSkeleton count={SUBSCRIPTION_PAGE_SIZE} />
+          ) : feed.isError && feedItems.length === 0 ? (
             <ErrorState
-              message="演员新作加载失败"
+              message="无法读取演员新作，请检查后端服务后重试"
               onRetry={() => void feed.refetch()}
               retrying={feed.isFetching}
             />
-          ) : page === 1 && feed.data.length === 0 ? (
+          ) : feedItems.length === 0 ? (
             <EmptyState
               title={selectedID === null ? '关注的演员暂时没有新作' : '这位演员暂时没有新作'}
             />
           ) : (
-            <MovieGridLayout>
-              {feed.data.map(item => (
-                <DiscoverMovieCard
-                  key={item.id}
-                  movie={{
-                    id: item.target_id,
-                    code: item.code,
-                    title: item.title,
-                    cover: item.cover,
-                    rating: 0,
-                    release_date: item.release_date ?? ''
-                  }}
-                />
-              ))}
-            </MovieGridLayout>
+            <>
+              {feed.isError ? (
+                <InlineError onRetry={() => void feed.refetch()} retrying={feed.isFetching}>
+                  演员新作刷新失败
+                </InlineError>
+              ) : null}
+              <MovieGridLayout>
+                {feedItems.map(item => (
+                  <DiscoverMovieCard
+                    key={item.id}
+                    movie={{
+                      id: item.target_id,
+                      code: item.code,
+                      title: item.title,
+                      cover: item.cover,
+                      rating: 0,
+                      release_date: item.release_date ?? ''
+                    }}
+                  />
+                ))}
+              </MovieGridLayout>
+              <ListPagination
+                page={page}
+                totalPages={pageCount}
+                disabled={feed.isFetching}
+                onPageChange={next =>
+                  onSearchChange({ ...search, page: next > 1 ? next : undefined })
+                }
+              />
+            </>
           )}
-          <ListPagination
-            page={page}
-            hasMore={(feed.data?.length ?? 0) === SUBSCRIPTION_PAGE_SIZE}
-            disabled={feed.isFetching}
-            onPageChange={next => onSearchChange({ ...search, page: next > 1 ? next : undefined })}
-          />
         </>
       )}
     </AppPage>

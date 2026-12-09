@@ -173,6 +173,15 @@ test('manual reconnect accepts the SSE snapshot without an additional HTTP task 
   expect(f.client.getQueryData(taskKeys.all)).toEqual([done])
 })
 
+test('an invalid first SSE snapshot falls back to HTTP instead of hanging', async () => {
+  const f = fixture()
+  expect(f.taskReads()).toBe(0)
+  await f.events.send('tasks', { invalid: true })
+  await vi.advanceTimersByTimeAsync(0)
+  expect(f.taskReads()).toBe(1)
+  expect(f.events.readyState).toBe(EventSourceStub.CLOSED)
+})
+
 test('a silent manual reconnect falls back to HTTP once at the connection timeout', async () => {
   const f = fixture()
   await f.events.send('tasks', [running])
@@ -218,24 +227,42 @@ test('an older HTTP fallback cannot overwrite a reconnected SSE snapshot', async
   expect(f.client.getQueryData(taskKeys.all)).toEqual([done])
 })
 
-test('initial revisions reconcile once, same-instance reconnects stay quiet, and a restart reconciles again', async () => {
+test('the first revisions event only seeds the baseline; later changes, reconnects, and restarts reconcile', async () => {
   const f = fixture()
-  const keys = [movieStateKeys.all, offlineKeys.all, libraryKeys.all, subscriptionKeys.all]
+  const keys = [
+    movieStateKeys.all,
+    offlineKeys.all,
+    ...libraryKeys.cards,
+    libraryKeys.pending,
+    libraryKeys.scrapeFailed,
+    actorKeys.all,
+    subscriptionKeys.all
+  ]
   for (const key of keys) f.client.setQueryData(key, [])
   const revisions = { library: 0, offline: 0, monitor: 0, instance: 'server-a' }
+  // The stream's opening event carries the current revisions; it only seeds the
+  // baseline because the mount queries are already fetching the same data.
   await f.events.send('changes', revisions)
   await vi.advanceTimersByTimeAsync(0)
-  for (const key of keys) {
-    expect(f.client.getQueryState(key)?.isInvalidated).toBe(true)
-    f.client.setQueryData(key, [])
-  }
+  for (const key of keys) expect(f.client.getQueryState(key)?.isInvalidated).toBe(false)
   // Same revisions and same instance: nothing changed, so nothing is refetched.
   await f.events.send('changes', revisions)
   await vi.advanceTimersByTimeAsync(0)
   for (const key of keys) expect(f.client.getQueryState(key)?.isInvalidated).toBe(false)
+  // A real library change refreshes its own domains only.
+  await f.events.send('changes', { ...revisions, library: 1 })
+  await vi.advanceTimersByTimeAsync(0)
+  for (const key of [...libraryKeys.cards, libraryKeys.pending, libraryKeys.scrapeFailed]) {
+    expect(f.client.getQueryState(key)?.isInvalidated).toBe(true)
+  }
+  expect(f.client.getQueryState(movieStateKeys.all)?.isInvalidated).toBe(true)
+  expect(f.client.getQueryState(offlineKeys.all)?.isInvalidated).toBe(true)
+  expect(f.client.getQueryState(actorKeys.all)?.isInvalidated).toBe(false)
+  expect(f.client.getQueryState(subscriptionKeys.all)?.isInvalidated).toBe(false)
+  for (const key of keys) f.client.setQueryData(key, [])
   // Reconnecting to the same instance with unchanged revisions stays quiet.
   f.reconnect()
-  await f.events.send('changes', revisions)
+  await f.events.send('changes', { ...revisions, library: 1 })
   await vi.advanceTimersByTimeAsync(0)
   for (const key of keys) expect(f.client.getQueryState(key)?.isInvalidated).toBe(false)
   // A restarted server (new instance) reset its counters, so the client re-baselines and refetches.
@@ -244,31 +271,154 @@ test('initial revisions reconcile once, same-instance reconnects stay quiet, and
   for (const key of keys) expect(f.client.getQueryState(key)?.isInvalidated).toBe(true)
 })
 
-test('library bursts refresh at once, then once per interval, without delaying offline views', async () => {
+test('the opening event seeds subscription targets without refreshing derived views', async () => {
   const f = fixture()
-  const library = [libraryKeys.all, actorKeys.all]
-  const reset = () => {
-    for (const key of [...library, offlineKeys.all]) f.client.setQueryData(key, [])
-  }
-  const invalidated = (key: readonly unknown[]) => f.client.getQueryState(key)?.isInvalidated
-  reset()
+  const targets = subscriptionKeys.targets('actor')
+  const lists = [subscriptionKeys.list('actor', 1, 100), subscriptionKeys.feed(null, 1)]
+  const catalogs = [actorKeys.catalog('', 'followed', 1), actorKeys.catalog('', '', 1)]
+  const detail = actorKeys.detail('actor-1')
+  const keys = [targets, ...lists, ...catalogs, detail]
+  for (const key of keys) f.client.setQueryData(key, [])
+  const snapshot = [{ id: 9, kind: 'actor', target_id: 'actor-9', status: 'active' }]
+  // The opening snapshot still carries the follow state for free, but neither
+  // the lists nor the actor views should refetch for it.
+  await f.events.send('changes', {
+    library: 0,
+    offline: 0,
+    monitor: 0,
+    subscriptions: 1,
+    instance: 'a',
+    subscription_targets: snapshot
+  })
+  await vi.advanceTimersByTimeAsync(0)
+  expect(f.client.getQueryData(targets)).toStrictEqual(snapshot)
+  for (const key of keys) expect(f.client.getQueryState(key)?.isInvalidated).toBe(false)
+})
+
+test('a monitor change applies the pushed targets snapshot without refetching actor views', async () => {
+  const f = fixture()
+  const targets = subscriptionKeys.targets('actor')
+  const lists = [subscriptionKeys.list('actor', 1, 100), subscriptionKeys.feed(null, 1)]
+  const catalogs = [actorKeys.catalog('', 'followed', 1), actorKeys.catalog('', '', 1)]
+  const detail = actorKeys.detail('actor-1')
+  const keys = [targets, ...lists, ...catalogs, detail]
+  for (const key of keys) f.client.setQueryData(key, [])
   await f.events.send('changes', { library: 0, offline: 0, monitor: 0, instance: 'a' })
   await vi.advanceTimersByTimeAsync(0)
-  for (const key of library) expect(invalidated(key)).toBe(true)
+  for (const key of keys) f.client.setQueryData(key, [])
+
+  const snapshot = [{ id: 9, kind: 'actor', target_id: 'actor-9', status: 'active' }]
+  await f.events.send('changes', {
+    library: 0,
+    offline: 0,
+    monitor: 0,
+    subscriptions: 1,
+    instance: 'a',
+    subscription_targets: snapshot
+  })
+  await vi.advanceTimersByTimeAsync(0)
+
+  expect(f.client.getQueryData(targets)).toStrictEqual(snapshot)
+  expect(f.client.getQueryState(targets)?.isInvalidated).toBe(false)
+  for (const key of lists) expect(f.client.getQueryState(key)?.isInvalidated).toBe(true)
+  expect(f.client.getQueryState(catalogs[0]!)?.isInvalidated).toBe(true)
+  expect(f.client.getQueryState(catalogs[1]!)?.isInvalidated).toBe(false)
+  expect(f.client.getQueryState(detail)?.isInvalidated).toBe(false)
+})
+
+test('a subscription change without a snapshot falls back to the old refresh path', async () => {
+  const f = fixture()
+  const subscriptions = subscriptionKeys.all
+  const actors = actorKeys.all
+  f.client.setQueryData(subscriptions, [])
+  f.client.setQueryData(actors, [])
+  await f.events.send('changes', { library: 0, offline: 0, monitor: 0, instance: 'a' })
+  await vi.advanceTimersByTimeAsync(0)
+  f.client.setQueryData(subscriptions, [])
+  f.client.setQueryData(actors, [])
+
+  await f.events.send('changes', {
+    library: 0,
+    offline: 0,
+    monitor: 0,
+    subscriptions: 1,
+    instance: 'a'
+  })
+  await vi.advanceTimersByTimeAsync(0)
+
+  expect(f.client.getQueryState(subscriptions)?.isInvalidated).toBe(true)
+  expect(f.client.getQueryState(actors)?.isInvalidated).toBe(true)
+})
+
+test('an old server without a subscriptions revision keeps the broad monitor fallback', async () => {
+  const f = fixture()
+  const subscriptions = subscriptionKeys.all
+  const actors = actorKeys.all
+  f.client.setQueryData(subscriptions, [])
+  f.client.setQueryData(actors, [])
+  await f.events.send('changes', { library: 0, offline: 0, monitor: 0, instance: 'a' })
+  await vi.advanceTimersByTimeAsync(0)
+  f.client.setQueryData(subscriptions, [])
+  f.client.setQueryData(actors, [])
+
+  await f.events.send('changes', { library: 0, offline: 0, monitor: 1, instance: 'a' })
+  await vi.advanceTimersByTimeAsync(0)
+
+  expect(f.client.getQueryState(subscriptions)?.isInvalidated).toBe(true)
+  expect(f.client.getQueryState(actors)?.isInvalidated).toBe(true)
+})
+
+test('library bursts refresh at once, then once per interval; actor views wait for the scan to settle', async () => {
+  const f = fixture()
+  const library = [...libraryKeys.cards, libraryKeys.pending, libraryKeys.scrapeFailed]
+  const untouched = [libraryKeys.filterOptions, libraryKeys.detail(1)]
+  const reset = () => {
+    for (const key of [...library, actorKeys.all, offlineKeys.all]) f.client.setQueryData(key, [])
+  }
+  const invalidated = (key: readonly unknown[]) => f.client.getQueryState(key)?.isInvalidated
+  for (const key of untouched) f.client.setQueryData(key, {})
   reset()
-  // A scrape burst inside the interval waits for one trailing refresh.
+  // The opening event seeds the revision baseline without refetching anything.
+  await f.events.send('changes', { library: 0, offline: 0, monitor: 0, instance: 'a' })
+  await vi.advanceTimersByTimeAsync(0)
+  for (const key of [...library, actorKeys.all, offlineKeys.all]) {
+    expect(invalidated(key)).toBe(false)
+  }
+  // The first real change refreshes at once and starts the interval.
   await f.events.send('changes', { library: 1, offline: 0, monitor: 0, instance: 'a' })
-  await f.events.send('changes', { library: 2, offline: 1, monitor: 0, instance: 'a' })
+  await vi.advanceTimersByTimeAsync(0)
+  for (const key of library) expect(invalidated(key)).toBe(true)
+  expect(invalidated(actorKeys.all)).toBe(false)
+  for (const key of untouched) expect(invalidated(key)).toBe(false)
+  reset()
+  // A scrape burst inside the interval waits for one trailing refresh and
+  // leaves actor views alone.
+  await f.events.send('changes', { library: 2, offline: 0, monitor: 0, instance: 'a' })
+  await f.events.send('changes', { library: 3, offline: 1, monitor: 0, instance: 'a' })
   await vi.advanceTimersByTimeAsync(0)
   for (const key of library) expect(invalidated(key)).toBe(false)
+  expect(invalidated(actorKeys.all)).toBe(false)
   expect(invalidated(offlineKeys.all)).toBe(true)
   await vi.advanceTimersByTimeAsync(1999)
   for (const key of library) expect(invalidated(key)).toBe(false)
+  expect(invalidated(actorKeys.all)).toBe(false)
   await vi.advanceTimersByTimeAsync(1)
   for (const key of library) expect(invalidated(key)).toBe(true)
+  expect(invalidated(actorKeys.all)).toBe(false)
+  for (const key of untouched) expect(invalidated(key)).toBe(false)
   reset()
-  // A reconnect must not drop the pending refresh: revisions are already recorded.
-  await f.events.send('changes', { library: 3, offline: 1, monitor: 0, instance: 'a' })
+  // After a full quiet interval the scan has settled: actor views refresh once.
+  await vi.advanceTimersByTimeAsync(2000)
+  expect(invalidated(actorKeys.all)).toBe(true)
+  expect(invalidated(libraryKeys.pending)).toBe(false)
+  reset()
+  // A change with no active interval refreshes at once and starts a new one.
+  await f.events.send('changes', { library: 4, offline: 1, monitor: 0, instance: 'a' })
+  await vi.advanceTimersByTimeAsync(0)
+  for (const key of library) expect(invalidated(key)).toBe(true)
+  reset()
+  // A change inside the interval is pending; reconnecting must flush it.
+  await f.events.send('changes', { library: 5, offline: 1, monitor: 0, instance: 'a' })
   await vi.advanceTimersByTimeAsync(0)
   for (const key of library) expect(invalidated(key)).toBe(false)
   f.reconnect()

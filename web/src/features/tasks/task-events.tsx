@@ -7,16 +7,28 @@ import { movieStateKeys } from '@/api/movie-states'
 import { cancelQueryRefresh, refreshQueries } from '@/api/query-refresh'
 import { libraryKeys } from '@/api/library'
 import { offlineKeys } from '@/api/offline'
-import { subscriptionKeys } from '@/api/subscriptions'
+import { subscriptionKeys, type SubscriptionTarget } from '@/api/subscriptions'
 import { TaskConnectionContext, type ConnectionState } from '@/api/task-stream'
-import { taskKeys, type Task, type TaskRevisions } from '@/api/tasks'
+import { parseTasks, taskKeys, type Task, type TaskRevisions } from '@/api/tasks'
 
 export { useTaskConnection } from '@/api/task-stream'
+
+type TaskChanges = TaskRevisions & { subscription_targets?: SubscriptionTarget[] | null }
 
 // Batch scrapes bump the library revision for every movie. Library and actor
 // views refresh at most once per interval: the first change refreshes at once,
 // later ones within the interval share one trailing refresh.
 const libraryRefreshInterval = 2000
+
+// A library revision changes the card lists and scan counters. Actor views
+// derive from library movies but change far less often, so they refresh once
+// after the scan settles instead of on every tick. Filter options and open
+// movie details keep their own stale times.
+const libraryChangeKeys = [
+  ...libraryKeys.cards,
+  libraryKeys.pending,
+  libraryKeys.scrapeFailed
+] as const
 
 export function TaskEventsProvider({ children }: PropsWithChildren) {
   const queryClient = useQueryClient()
@@ -41,6 +53,7 @@ export function TaskEventsProvider({ children }: PropsWithChildren) {
     let probeController: AbortController | undefined
     let libraryTimer: ReturnType<typeof setTimeout> | undefined
     let libraryPending = false
+    let actorRefreshPending = false
     let disposed = false
 
     function refreshLibrary() {
@@ -48,11 +61,20 @@ export function TaskEventsProvider({ children }: PropsWithChildren) {
         libraryPending = true
         return
       }
-      void refreshQueries(queryClient, libraryKeys.all, actorKeys.all)
+      void refreshQueries(queryClient, ...libraryChangeKeys)
       libraryTimer = setTimeout(() => {
         libraryTimer = undefined
-        if (!libraryPending) return
+        if (!libraryPending) {
+          // A whole interval without library changes means the scan settled;
+          // actor views derived from it can refresh once at the end.
+          if (actorRefreshPending) {
+            actorRefreshPending = false
+            void refreshQueries(queryClient, actorKeys.all)
+          }
+          return
+        }
         libraryPending = false
+        actorRefreshPending = true
         refreshLibrary()
       }, libraryRefreshInterval)
     }
@@ -114,7 +136,15 @@ export function TaskEventsProvider({ children }: PropsWithChildren) {
 
     events.addEventListener('tasks', async (event: MessageEvent<string>) => {
       if (disposed) return
-      const snapshot = JSON.parse(event.data) as Task[]
+      let snapshot: Task[]
+      try {
+        snapshot = parseTasks(JSON.parse(event.data))
+      } catch {
+        // A contract-incompatible snapshot cannot be trusted. Drop the stream,
+        // fall back to HTTP and retry instead of waiting forever in "connecting".
+        void restartConnection()
+        return
+      }
       await cancelQueryRefresh(queryClient, taskKeys.all)
       if (disposed || events.readyState !== EventSource.OPEN) return
       queryClient.setQueryData(taskKeys.all, snapshot)
@@ -125,12 +155,22 @@ export function TaskEventsProvider({ children }: PropsWithChildren) {
 
     events.addEventListener('changes', (event: MessageEvent<string>) => {
       if (disposed) return
-      const next = JSON.parse(event.data) as TaskRevisions
+      const next = JSON.parse(event.data) as TaskChanges
       waitForActivity()
+      // The stream always opens with a full revision snapshot. With no stored
+      // baseline this is the app's first event: seed the baseline instead of
+      // refetching what the mount queries are already fetching.
+      const stored = revisionsRef.current
+      if (!stored) {
+        if (next.subscription_targets) {
+          queryClient.setQueryData(subscriptionKeys.targets('actor'), next.subscription_targets)
+        }
+        revisionsRef.current = next
+        return
+      }
       // Revisions reset to zero when the server restarts. A changed instance
       // means the stored counters are stale, so re-baseline (refetch all).
-      const stored = revisionsRef.current
-      const prev = stored?.instance === next.instance ? stored : undefined
+      const prev = stored.instance === next.instance ? stored : undefined
       const keys: QueryKey[] = []
       const libraryChanged = prev?.library !== next.library
       // Actor catalog and detail derive from library movies (counts, films, merges).
@@ -138,7 +178,36 @@ export function TaskEventsProvider({ children }: PropsWithChildren) {
       if (libraryChanged || prev?.offline !== next.offline) {
         keys.push(movieStateKeys.all, offlineKeys.all)
       }
-      if (prev?.monitor !== next.monitor) keys.push(subscriptionKeys.all, actorKeys.all)
+      if (!prev) {
+        if (next.subscription_targets) {
+          queryClient.setQueryData(subscriptionKeys.targets('actor'), next.subscription_targets)
+          keys.push(subscriptionKeys.lists, subscriptionKeys.feeds, actorKeys.all)
+        } else {
+          keys.push(subscriptionKeys.all, actorKeys.all)
+        }
+      } else if (prev.subscriptions !== next.subscriptions) {
+        if (next.subscription_targets) {
+          // The server embeds the current follow state, so targets do not need
+          // another HTTP read. The mutation only marks filtered catalogs stale;
+          // the snapshot refreshes them here, including in other tabs.
+          queryClient.setQueryData(subscriptionKeys.targets('actor'), next.subscription_targets)
+          keys.push(subscriptionKeys.lists, subscriptionKeys.feeds)
+          void queryClient.invalidateQueries({
+            queryKey: actorKeys.catalogs,
+            predicate: query => Boolean(query.queryKey[3])
+          })
+        } else {
+          // Older servers without the snapshot fall back to the previous refresh.
+          keys.push(subscriptionKeys.all, actorKeys.all)
+        }
+      } else if (prev.monitor !== next.monitor) {
+        if (next.subscriptions === undefined) {
+          // Old servers only ship the monitor revision; keep the full fallback.
+          keys.push(subscriptionKeys.all, actorKeys.all)
+        } else {
+          keys.push(subscriptionKeys.lists, subscriptionKeys.feeds)
+        }
+      }
       revisionsRef.current = next
       void refreshQueries(queryClient, ...keys)
     })
@@ -167,7 +236,7 @@ export function TaskEventsProvider({ children }: PropsWithChildren) {
       clearTimeout(connectionTimer)
       clearTimeout(libraryTimer)
       // The revisions are already recorded, so a reconnect would not repeat it.
-      if (libraryPending) void refreshQueries(queryClient, libraryKeys.all, actorKeys.all)
+      if (libraryPending) void refreshQueries(queryClient, ...libraryChangeKeys)
     }
   }, [queryClient, attempt])
 

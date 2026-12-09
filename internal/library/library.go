@@ -5,11 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"entgo.io/ent/dialect/sql"
+	"golang.org/x/sync/singleflight"
+
 	"github.com/ppxb/miyabi/internal/database"
 	"github.com/ppxb/miyabi/internal/domain"
 	"github.com/ppxb/miyabi/internal/drive"
@@ -24,7 +26,6 @@ import (
 	mediaimage "github.com/ppxb/miyabi/internal/image"
 	"github.com/ppxb/miyabi/internal/library/scan"
 	"github.com/ppxb/miyabi/internal/movieflags"
-	"github.com/ppxb/miyabi/internal/syncx"
 	"github.com/ppxb/miyabi/internal/tasks"
 )
 
@@ -44,8 +45,11 @@ type Tag struct {
 const (
 	finishedProgressRatio = 0.95
 	// listingCountTTL bounds staleness for changes outside the task system;
-	// task activity (such as scan completion) invalidates entries sooner.
-	listingCountTTL        = 10 * time.Second
+	// library revision changes (scan, scrape, local import, retry) invalidate
+	// entries sooner.
+	listingCountTTL        = time.Minute
+	pendingCountTTL        = 30 * time.Second
+	filterOptionsTTL       = 10 * time.Minute
 	listingCountCacheLimit = 64
 )
 
@@ -53,6 +57,13 @@ type listingCountEntry struct {
 	total   int
 	version uint64
 	expires time.Time
+}
+
+type filterOptionsEntry struct {
+	scope   string
+	version uint64
+	expires time.Time
+	options FilterOptions
 }
 
 type Movie struct {
@@ -85,18 +96,18 @@ type Movie struct {
 }
 
 type Page struct {
-	Source  *domain.LibrarySource `json:"source,omitempty"`
-	Movies  []Movie               `json:"movies"`
-	Total   int                   `json:"total"`
-	Page    int                   `json:"page"`
-	HasMore bool                  `json:"has_more"`
+	Source *domain.LibrarySource `json:"source,omitempty"`
+	Movies []Movie               `json:"movies"`
+	Total  int                   `json:"total"`
+	Page   int                   `json:"page"`
+	Limit  int                   `json:"limit"`
 }
 
 // BrowseFilter controls a filtered, paginated library browse.
 type BrowseFilter struct {
 	Query        string
 	Sort         string // "recent" (default), "rating", "release"
-	Source       string // "" (all), "115", "guangya", "local"
+	Source       string // "" (all), "115", "guangya", "pikpak", "local"
 	ScrapeStatus string // "" (all), "done", "pending", "failed"
 	HighRated    bool
 	ActorNames   []string
@@ -126,11 +137,13 @@ type Service struct {
 	scanner      *scan.Scanner
 	localScanner *scan.LocalScanner
 	exportMgr    *export.Manager
-	scanLock     syncx.ContextLock
 	sources      func(context.Context) ([]domain.LibrarySource, error)
 	localSources func(context.Context) ([]domain.LocalScanTarget, error)
 	countMu      sync.Mutex
 	counts       map[string]listingCountEntry
+	countGroup   singleflight.Group
+	filterMu     sync.Mutex
+	filterCache  filterOptionsEntry
 }
 
 type Options struct {
@@ -139,7 +152,9 @@ type Options struct {
 	Sources func(context.Context) ([]domain.LibrarySource, error)
 	// LocalSources supplies the enabled local source directories.
 	LocalSources func(context.Context) ([]domain.LocalScanTarget, error)
-	// Pacing defaults to scan.DefaultPacing; tests can provide a no-op.
+	// Pacing optionally delays scan pages after a configured number of
+	// directory requests; production uses it to keep 115 risk control cool.
+	// Tests may provide a no-op.
 	Pacing func(context.Context) error
 }
 
@@ -168,6 +183,8 @@ func New(database *ent.Client, d *drive.Drive, tasks *tasks.Service, images *med
 	return svc
 }
 
+// StartScan queues a cloud catalog scan: the root listing creates movie
+// folders, while their file contents are resolved later.
 func (s *Service) StartScan(ctx context.Context) (domain.TaskInfo, error) {
 	info, queued, err := s.enqueueAllScans(ctx, false)
 	if err != nil {
@@ -191,12 +208,13 @@ func (s *Service) StartRebuild(ctx context.Context) (domain.TaskInfo, error) {
 	return info, nil
 }
 
-// enqueueAllScans queues a full scan (or rebuild) for every enabled source:
-// configured local directories and enabled 115 sources. It reports the first
-// queued task and whether anything was
-// configured, so callers can fall back to the single primary mount only when no
-// sources exist. This keeps multi-account and local-only setups from needlessly
-// requiring one specific 115 account to be logged in.
+// enqueueAllScans queues a scan (or rebuild) for every enabled source:
+// configured local directories and enabled cloud sources. Cloud sources use the
+// root-folder catalog mode; local sources keep their local scanner. It reports
+// the first queued task and whether anything is configured, so callers can
+// fall back to the single primary mount only when no sources exist. This keeps
+// multi-account and local-only setups from needlessly requiring one specific
+// 115 account to be logged in.
 func (s *Service) enqueueAllScans(ctx context.Context, rebuild bool) (domain.TaskInfo, bool, error) {
 	var first domain.TaskInfo
 	queued := false
@@ -243,9 +261,9 @@ func (s *Service) enqueueAllScans(ctx context.Context, rebuild bool) (domain.Tas
 		var info domain.TaskInfo
 		var err error
 		if rebuild {
-			info, err = s.enqueueScan(ctx, src, true, task.StatusQueued, task.StatusRunning)
+			info, err = s.EnqueueCatalogScan(ctx, src, true, task.StatusQueued, task.StatusRunning)
 		} else {
-			info, err = s.EnqueueScan(ctx, src)
+			info, err = s.EnqueueCatalogScan(ctx, src, false, task.StatusQueued, task.StatusRunning)
 		}
 		if err := record(info, err); err != nil {
 			return first, queued, err
@@ -287,11 +305,9 @@ func (s *Service) SetMediaNotifier(notifier export.MediaNotifier) {
 	s.localScanner.SetMediaNotifier(notifier)
 }
 
+// Scan performs one library scan. The single-worker KindScan pool serializes
+// scans, so callers must not invoke this concurrently.
 func (s *Service) Scan(ctx context.Context, job tasks.Job) error {
-	if err := s.scanLock.Lock(ctx); err != nil {
-		return err
-	}
-	defer s.scanLock.Unlock()
 	payload, err := tasks.DecodePayload[domain.ScanPayload](job.Payload)
 	if err != nil {
 		return err
@@ -369,7 +385,7 @@ func (s *Service) StartIncrementalSync(ctx context.Context) (int, error) {
 		list, err := s.sources(ctx)
 		errs = append(errs, err)
 		for _, source := range list {
-			if _, err := s.EnqueueSyncMode(ctx, source, false); err != nil {
+			if _, err := s.EnqueueCatalogSync(ctx, source, task.StatusQueued, task.StatusRunning); err != nil {
 				errs = append(errs, fmt.Errorf("queue cloud source %s: %w", source.AccountID, err))
 				continue
 			}
@@ -381,13 +397,16 @@ func (s *Service) StartIncrementalSync(ctx context.Context) (int, error) {
 
 // PendingCount reports movies across the aggregated sources still awaiting metadata.
 func (s *Service) PendingCount(ctx context.Context) (int, error) {
-	scope, err := s.scope(ctx)
+	sources, err := s.cloudSources(ctx)
 	if err != nil {
 		return 0, err
 	}
-	return s.database.Movie.Query().
-		Where(movie.HasFilesWith(scope), movie.ScrapeStatusEQ(movie.ScrapeStatusPending)).
-		Count(ctx)
+	scope := fileScope(sources)
+	return s.cachedListingCount(ctx, "pending\x1d"+listingScopeKey(sources), pendingCountTTL, func(ctx context.Context) (int, error) {
+		return s.database.Movie.Query().
+			Where(movie.HasFilesWith(scope), movie.ScrapeStatusEQ(movie.ScrapeStatusPending)).
+			Count(ctx)
+	})
 }
 
 // scope aggregates files across the primary mount, configured cloud sources and
@@ -412,7 +431,8 @@ func (s *Service) cloudSources(ctx context.Context) ([]domain.LibrarySource, err
 	return s.mergeSources(ctx, mounts)
 }
 
-// mountList loads every mounted 115 account's library source once.
+// mountList loads every mounted 115 account's library source once. The drive
+// caches the list until a mount or account row changes.
 func (s *Service) mountList(ctx context.Context) ([]domain.LibrarySource, error) {
 	if s.drive == nil {
 		return nil, nil
@@ -520,88 +540,88 @@ func browseCountKey(filter BrowseFilter, sources []domain.LibrarySource) string 
 		listingScopeKey(sources))
 }
 
-// listingVersion changes whenever task activity publishes an update, including
-// scan completion, so cached totals do not outlive the work that changed them.
+// listingVersion changes only when committed library data changes, so task
+// progress updates do not evict cached totals before the work is done.
 func (s *Service) listingVersion() uint64 {
 	if s.tasks == nil {
 		return 0
 	}
-	return s.tasks.Version()
+	return s.tasks.Revisions().Library
 }
 
-// cachedListingCount reuses a recently computed listing total. The short TTL
-// covers changes outside the task system while the task version invalidates
-// entries as soon as a scan or other task commits.
-func (s *Service) cachedListingCount(key string, count func() (int, error)) (int, error) {
+// cachedListingCount reuses a recently computed listing total. A library
+// revision change invalidates entries immediately; the TTL bounds changes
+// outside the task system. Concurrent misses for the same filter share one
+// count query.
+func (s *Service) cachedListingCount(ctx context.Context, key string, ttl time.Duration, count func(context.Context) (int, error)) (int, error) {
 	version := s.listingVersion()
-	s.countMu.Lock()
-	if entry, ok := s.counts[key]; ok && entry.version == version && time.Now().Before(entry.expires) {
-		s.countMu.Unlock()
-		return entry.total, nil
+	if total, ok := s.cachedListingTotal(key, version); ok {
+		return total, nil
 	}
-	s.countMu.Unlock()
-	total, err := count()
+	flightKey := key + "\x1d" + strconv.FormatUint(version, 10)
+	fetchCtx := context.WithoutCancel(ctx)
+	value, err, _ := s.countGroup.Do(flightKey, func() (any, error) {
+		// Another caller may have filled the cache while this one waited.
+		if total, ok := s.cachedListingTotal(key, version); ok {
+			return total, nil
+		}
+		total, err := count(fetchCtx)
+		if err != nil {
+			return 0, err
+		}
+		s.storeListingTotal(key, total, version, ttl)
+		return total, nil
+	})
 	if err != nil {
 		return 0, err
 	}
-	s.countMu.Lock()
-	if s.counts == nil || len(s.counts) >= listingCountCacheLimit {
-		s.counts = make(map[string]listingCountEntry)
-	}
-	s.counts[key] = listingCountEntry{total: total, version: version, expires: time.Now().Add(listingCountTTL)}
-	s.countMu.Unlock()
-	return total, nil
+	return value.(int), nil
 }
 
+func (s *Service) cachedListingTotal(key string, version uint64) (int, bool) {
+	s.countMu.Lock()
+	defer s.countMu.Unlock()
+	entry, ok := s.counts[key]
+	if !ok || entry.version != version || !time.Now().Before(entry.expires) {
+		return 0, false
+	}
+	return entry.total, true
+}
+
+func (s *Service) storeListingTotal(key string, total int, version uint64, ttl time.Duration) {
+	if s.listingVersion() != version {
+		return
+	}
+	now := time.Now()
+	s.countMu.Lock()
+	defer s.countMu.Unlock()
+	if _, exists := s.counts[key]; !exists && len(s.counts) >= listingCountCacheLimit {
+		for existing, entry := range s.counts {
+			if !now.Before(entry.expires) {
+				delete(s.counts, existing)
+			}
+		}
+		for len(s.counts) >= listingCountCacheLimit {
+			var oldestKey string
+			var oldest time.Time
+			for existing, entry := range s.counts {
+				if oldest.IsZero() || entry.expires.Before(oldest) {
+					oldestKey, oldest = existing, entry.expires
+				}
+			}
+			delete(s.counts, oldestKey)
+		}
+	}
+	if s.counts == nil {
+		s.counts = make(map[string]listingCountEntry)
+	}
+	s.counts[key] = listingCountEntry{total: total, version: version, expires: now.Add(ttl)}
+}
+
+// Movies lists library movies in the default browse order (newest addition
+// first), with the page clamped to the available range like BrowseMovies.
 func (s *Service) Movies(ctx context.Context, page, limit int) (Page, error) {
-	mounts, err := s.mountList(ctx)
-	if err != nil {
-		return Page{}, err
-	}
-	sources, err := s.mergeSources(ctx, mounts)
-	if err != nil {
-		return Page{}, err
-	}
-	result := Page{Movies: []Movie{}, Page: page, Source: firstSource(mounts)}
-	scope := fileScope(sources)
-	result.Total, err = s.cachedListingCount("movies\x1d"+listingScopeKey(sources), func() (int, error) {
-		return s.database.File.Query().Where(scope).Aggregate(func(selector *sql.Selector) string {
-			return sql.As("COUNT(DISTINCT "+selector.C(file.FieldMovieID)+")", "total")
-		}).Int(ctx)
-	})
-	if err != nil {
-		return result, fmt.Errorf("count library index: %w", err)
-	}
-	if result.Total == 0 {
-		return result, nil
-	}
-	order := []movie.OrderOption{ent.Desc(movie.FieldCreatedAt), ent.Desc(movie.FieldID)}
-	records, err := s.database.Movie.Query().Where(movie.HasFilesWith(scope)).
-		Select(movie.FieldID, movie.FieldCode, movie.FieldTitle, movie.FieldCover, movie.FieldPoster,
-			movie.FieldFanarts, movie.FieldReleaseDate, movie.FieldDuration, movie.FieldRating,
-			movie.FieldRating10,
-			movie.FieldDirectorID, movie.FieldDirectorName, movie.FieldMakerID, movie.FieldMakerName,
-			movie.FieldSeriesID, movie.FieldSeriesName,
-			movie.FieldScrapeStatus).
-		Order(order...).
-		Offset((page - 1) * limit).Limit(limit).
-		WithActors(func(query *ent.ActorQuery) {
-			query.Select(actor.FieldID, actor.FieldProvider, actor.FieldSourceID, actor.FieldName).Order(ent.Asc(actor.FieldName), ent.Asc(actor.FieldID))
-		}).All(ctx)
-	if err != nil {
-		return result, fmt.Errorf("list library movies: %w", err)
-	}
-	for _, record := range records {
-		result.Movies = append(result.Movies, movieItem(record))
-	}
-	if err := s.markFileFlags(ctx, result.Movies, sources); err != nil {
-		return result, err
-	}
-	if err := s.markWatchState(ctx, result.Movies); err != nil {
-		return result, err
-	}
-	result.HasMore = (page-1)*limit+len(result.Movies) < result.Total
-	return result, nil
+	return s.BrowseMovies(ctx, BrowseFilter{Page: page, Limit: limit})
 }
 
 func movieItem(record *ent.Movie) Movie {
@@ -792,7 +812,7 @@ func normalizeSort(value string) string {
 
 func normalizeSource(value string) string {
 	switch value {
-	case "115", "guangya", "local":
+	case "115", "guangya", "pikpak", "local":
 		return value
 	default:
 		return ""
@@ -824,7 +844,7 @@ func (s *Service) BrowseMovies(ctx context.Context, filter BrowseFilter) (Page, 
 	if err != nil {
 		return Page{}, err
 	}
-	result := Page{Movies: []Movie{}, Page: filter.Page, Source: firstSource(mounts)}
+	result := Page{Movies: []Movie{}, Page: filter.Page, Limit: filter.Limit, Source: firstSource(mounts)}
 	scope := fileScope(sources)
 
 	preds := []predicate.Movie{movie.HasFilesWith(scope)}
@@ -837,7 +857,7 @@ func (s *Service) BrowseMovies(ctx context.Context, filter BrowseFilter) (Page, 
 	switch filter.Source {
 	case "local":
 		preds = append(preds, movie.HasFilesWith(file.AccountIDEQ(domain.LocalAccountID)))
-	case "115", "guangya":
+	case "115", "guangya", "pikpak":
 		scoped := cloudFileScopeProvider(sources, filter.Source)
 		if scoped == nil {
 			return result, nil
@@ -877,7 +897,7 @@ func (s *Service) BrowseMovies(ctx context.Context, filter BrowseFilter) (Page, 
 		preds = append(preds, movie.Rating10GTE(highRatedThreshold))
 	}
 
-	total, err := s.cachedListingCount(browseCountKey(filter, sources), func() (int, error) {
+	total, err := s.cachedListingCount(ctx, browseCountKey(filter, sources), listingCountTTL, func(ctx context.Context) (int, error) {
 		return s.database.Movie.Query().Where(preds...).Count(ctx)
 	})
 	if err != nil {
@@ -925,12 +945,13 @@ func (s *Service) BrowseMovies(ctx context.Context, filter BrowseFilter) (Page, 
 	if err := s.markWatchState(ctx, result.Movies); err != nil {
 		return result, err
 	}
-	result.HasMore = start+len(items) < total
 	return result, nil
 }
 
 // FilterOptions lists the actors, makers and series present in the library
-// scope so the browse page can offer deduplicated filters.
+// scope so the browse page can offer deduplicated filters. The result is
+// cached and invalidated when the library revision changes, which task
+// progress alone does not.
 func (s *Service) FilterOptions(ctx context.Context) (FilterOptions, error) {
 	result := FilterOptions{
 		Actors: []FilterOption{},
@@ -940,6 +961,33 @@ func (s *Service) FilterOptions(ctx context.Context) (FilterOptions, error) {
 	sources, err := s.cloudSources(ctx)
 	if err != nil {
 		return result, err
+	}
+	scope := listingScopeKey(sources)
+	version := s.listingVersion()
+	s.filterMu.Lock()
+	cached := s.filterCache
+	s.filterMu.Unlock()
+	if cached.scope == scope && cached.version == version && time.Now().Before(cached.expires) {
+		return cached.options, nil
+	}
+	result, err = s.loadFilterOptions(ctx, sources)
+	if err != nil {
+		return result, err
+	}
+	s.filterMu.Lock()
+	s.filterCache = filterOptionsEntry{
+		scope: scope, version: version,
+		expires: time.Now().Add(filterOptionsTTL), options: result,
+	}
+	s.filterMu.Unlock()
+	return result, nil
+}
+
+func (s *Service) loadFilterOptions(ctx context.Context, sources []domain.LibrarySource) (FilterOptions, error) {
+	result := FilterOptions{
+		Actors: []FilterOption{},
+		Makers: []FilterOption{},
+		Series: []FilterOption{},
 	}
 	movieInScope := movie.HasFilesWith(fileScope(sources))
 

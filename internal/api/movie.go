@@ -2,10 +2,14 @@ package api
 
 import (
 	"context"
+	"errors"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
+	"golang.org/x/sync/singleflight"
+
 	"github.com/ppxb/miyabi/internal/domain"
+	mediaimage "github.com/ppxb/miyabi/internal/image"
 	lib "github.com/ppxb/miyabi/internal/library"
 )
 
@@ -89,21 +93,29 @@ func libraryTopRatedHandler(library LibraryManager) gin.HandlerFunc {
 func libraryBrowseHandler(library LibraryManager) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		query, ok := bindQuery[struct {
-			Page  int `form:"page,default=1" binding:"min=1"`
-			Limit int `form:"limit,default=20" binding:"min=1,max=100"`
+			Query        string   `form:"q"`
+			Sort         string   `form:"sort,default=recent"`
+			Source       string   `form:"source"`
+			ScrapeStatus string   `form:"status"`
+			HighRated    bool     `form:"high"`
+			ActorNames   []string `form:"actor"`
+			MakerNames   []string `form:"maker"`
+			SeriesNames  []string `form:"series"`
+			Page         int      `form:"page,default=1" binding:"min=1"`
+			Limit        int      `form:"limit,default=20" binding:"min=1,max=100"`
 		}](c)
 		if !ok {
 			return
 		}
 		filter := lib.BrowseFilter{
-			Query:        c.Query("q"),
-			Sort:         c.DefaultQuery("sort", "recent"),
-			Source:       c.Query("source"),
-			ScrapeStatus: c.Query("status"),
-			HighRated:    c.Query("high") == "true" || c.Query("high") == "1",
-			ActorNames:   c.QueryArray("actor"),
-			MakerNames:   c.QueryArray("maker"),
-			SeriesNames:  c.QueryArray("series"),
+			Query:        query.Query,
+			Sort:         query.Sort,
+			Source:       query.Source,
+			ScrapeStatus: query.ScrapeStatus,
+			HighRated:    query.HighRated,
+			ActorNames:   query.ActorNames,
+			MakerNames:   query.MakerNames,
+			SeriesNames:  query.SeriesNames,
 			Page:         query.Page,
 			Limit:        query.Limit,
 		}
@@ -131,25 +143,42 @@ func libraryMovieHandler(library LibraryManager, discover CatalogueManager) gin.
 		if err == nil {
 			// Recommendations come from the saved metadata and the local library,
 			// matching the discover detail without a catalogue request.
-			actors, related, recErr := discover.LocalRecommendations(c.Request.Context(), domain.MovieMetadata{Detail: detail.MovieDetail})
-			if recErr != nil {
-				c.Error(recErr)
-			} else {
-				detail.ActorMovies = actors
-				detail.RelatedMovies = related
-			}
+			discover.AttachRecommendations(c.Request.Context(), domain.MovieMetadata{Detail: detail.MovieDetail}, &detail.MovieDetail)
 		}
 		respond(c, detail, err)
 	}
 }
 
-func libraryPreviewHandler(library LibraryManager, metadata MetadataManager) gin.HandlerFunc {
+var errPreviewWidth = errors.New("preview width must be 320 or 480")
+
+// previewWidth maps the requested preview variant to a width; zero means the
+// original image.
+func previewWidth(raw string) (int, bool) {
+	switch raw {
+	case "":
+		return 0, true
+	case "320":
+		return 320, true
+	case "480":
+		return 480, true
+	default:
+		return 0, false
+	}
+}
+
+func libraryPreviewHandler(library LibraryManager, metadata MetadataManager, images *mediaimage.Cache) gin.HandlerFunc {
+	var requests singleflight.Group
 	return func(c *gin.Context) {
 		uri, ok := bindURI[struct {
 			ID    int `uri:"id" binding:"min=1"`
 			Index int `uri:"index" binding:"min=0"`
 		}](c)
 		if !ok {
+			return
+		}
+		width, ok := previewWidth(c.Query("w"))
+		if !ok {
+			c.Error(badRequest(errPreviewWidth))
 			return
 		}
 		candidate, err := library.Preview(c.Request.Context(), uri.ID, uri.Index)
@@ -160,13 +189,26 @@ func libraryPreviewHandler(library LibraryManager, metadata MetadataManager) gin
 		if c.Query("thumb") == "1" && candidate.Thumbnail != "" {
 			candidate.URL = candidate.Thumbnail
 		}
-		media, err := metadata.Image(c.Request.Context(), candidate)
+		// Concurrent requesters share one provider fetch, and resized variants are
+		// cached on disk. A caller that leaves must not cancel the shared work.
+		fetchCtx := context.WithoutCancel(c.Request.Context())
+		key := candidate.Provider + "\x00" + mediaimage.ThumbnailKey(candidate.URL, width)
+		value, err, _ := requests.Do(key, func() (any, error) {
+			if width <= 0 {
+				return metadata.Image(fetchCtx, candidate)
+			}
+			return images.Thumbnail(fetchCtx, candidate.URL, width, func(ctx context.Context, url string) (domain.Media, error) {
+				request := candidate
+				request.URL = url
+				return metadata.Image(ctx, request)
+			})
+		})
 		if err != nil {
 			c.Error(err)
 			return
 		}
-		c.Header("Cache-Control", "private, max-age=3600")
-		c.Data(http.StatusOK, media.ContentType, media.Body)
+		media, _ := value.(domain.Media)
+		writeCachedImage(c, media.Body, media.ContentType, 3600)
 	}
 }
 
@@ -210,11 +252,9 @@ func libraryMoviesHandler(library LibraryManager) gin.HandlerFunc {
 
 func libraryScanHandler(library LibraryManager, emby EmbyManager) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if emby != nil {
-			if err := emby.RetryPending(c.Request.Context()); err != nil {
-				c.Error(err)
-				return
-			}
+		if err := emby.RetryPending(c.Request.Context()); err != nil {
+			c.Error(err)
+			return
 		}
 		task, err := library.StartScan(c.Request.Context())
 		accepted(c, task, err)

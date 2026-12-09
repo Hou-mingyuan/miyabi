@@ -87,6 +87,142 @@ func hasColumn(t *testing.T, store *Store, table, column string) bool {
 	return count > 0
 }
 
+func TestSQLiteBoundsConnectionPool(t *testing.T) {
+	store, err := Open(t.Context(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	if got := store.db.Stats().MaxOpenConnections; got != 8 {
+		t.Fatalf("MaxOpenConnections = %d, want 8", got)
+	}
+}
+
+func TestMovieActorReverseIndex(t *testing.T) {
+	ctx := t.Context()
+	store, err := Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	movie := store.Client.Movie.Create().SetCode("BE05-001").SaveX(ctx)
+	profile := store.Client.ActorProfile.Create().SetMatchKey("be05").SetName("BE05 Actor").SaveX(ctx)
+	actor := store.Client.Actor.Create().SetProvider("fanza").SetSourceID("be05-1").SetName("BE05 Actor").
+		SetProfileID(profile.ID).SaveX(ctx)
+	movie.Update().AddActorIDs(actor.ID).ExecX(ctx)
+
+	rows, err := store.db.QueryContext(ctx, `EXPLAIN QUERY PLAN
+		SELECT actors.actor_profile, COUNT(DISTINCT movie_actors.movie_id)
+		FROM actors JOIN movie_actors ON movie_actors.actor_id = actors.id
+		WHERE actors.actor_profile IN (?)
+		GROUP BY actors.actor_profile`, profile.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var details []string
+	for rows.Next() {
+		var id, parent, unused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+			t.Fatal(err)
+		}
+		details = append(details, detail)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	plan := strings.Join(details, "\n")
+	if !strings.Contains(plan, "movie_actors_actor_id") || strings.Contains(plan, "SCAN movie_actors") {
+		t.Fatalf("movie_actors reverse index not used: %s", plan)
+	}
+}
+
+func TestSQLiteUsesWALSynchronousNormal(t *testing.T) {
+	store, err := Open(t.Context(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	var journalMode string
+	var synchronous int
+	if err := store.db.QueryRowContext(t.Context(), "PRAGMA journal_mode").Scan(&journalMode); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.db.QueryRowContext(t.Context(), "PRAGMA synchronous").Scan(&synchronous); err != nil {
+		t.Fatal(err)
+	}
+	if journalMode != "wal" || synchronous != 1 {
+		t.Fatalf("journal_mode = %s, synchronous = %d; want wal and 1 (NORMAL)", journalMode, synchronous)
+	}
+}
+
+func TestWatchHistoryCascadesWithMovieDeletion(t *testing.T) {
+	store, err := Open(t.Context(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	var foreignKeys int
+	if err := store.db.QueryRowContext(t.Context(),
+		`SELECT count(*) FROM pragma_foreign_key_list('watch_histories') WHERE "table" = 'movies'`).
+		Scan(&foreignKeys); err != nil {
+		t.Fatal(err)
+	}
+	if foreignKeys == 0 {
+		t.Fatal("watch_histories.movie_id foreign key is missing")
+	}
+	movie := store.Client.Movie.Create().SetCode("BE30-001").SaveX(t.Context())
+	store.Client.WatchHistory.Create().
+		SetMovieID(movie.ID).SetFileID("video").SetPosition(12.5).SetDuration(100).
+		SaveX(t.Context())
+	if err := store.Client.Movie.DeleteOne(movie).Exec(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if count := store.Client.WatchHistory.Query().CountX(t.Context()); count != 0 {
+		t.Fatalf("watch history rows survived the movie delete: %d", count)
+	}
+}
+
+func TestScanCheckpointCascadesWithTaskDeletion(t *testing.T) {
+	store, err := Open(t.Context(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	scanTask := store.Client.Task.Create().SetType("scan").SaveX(t.Context())
+	store.Client.ScanCheckpoint.Create().SetTaskID(scanTask.ID).SetDirectories([]byte("checkpoint")).SaveX(t.Context())
+	if err := store.Client.Task.DeleteOne(scanTask).Exec(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if count := store.Client.ScanCheckpoint.Query().CountX(t.Context()); count != 0 {
+		t.Fatalf("scan checkpoints survived the task delete: %d", count)
+	}
+}
+
+func TestActorAliasesEnforceUniqueAndCascade(t *testing.T) {
+	store, err := Open(t.Context(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	profile := store.Client.ActorProfile.Create().SetMatchKey("be31").SetName("BE31 Actor").SaveX(t.Context())
+	normalized := domain.NormalizeActorName("Yua Mikami")
+	store.Client.ActorAlias.Create().SetActorID(profile.ID).SetAlias("Yua Mikami").SetNormalized(normalized).SaveX(t.Context())
+	if _, err := store.Client.ActorAlias.Create().
+		SetActorID(profile.ID).SetAlias("yua mikami").SetNormalized(normalized).Save(t.Context()); err == nil {
+		t.Fatal("duplicate (actor, normalized) alias was accepted")
+	}
+	other := store.Client.ActorProfile.Create().SetMatchKey("be31-2").SetName("Other Actor").SaveX(t.Context())
+	store.Client.ActorAlias.Create().SetActorID(other.ID).SetAlias("Yua Mikami").SetNormalized(normalized).SaveX(t.Context())
+	if err := store.Client.ActorProfile.DeleteOne(profile).Exec(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if count := store.Client.ActorAlias.Query().CountX(t.Context()); count != 1 {
+		t.Fatalf("aliases after profile delete = %d, want 1 (other profile's)", count)
+	}
+}
+
 func TestLibraryIndexesAndRecordsSurviveReopen(t *testing.T) {
 	directory := t.TempDir()
 	store, err := Open(t.Context(), directory)

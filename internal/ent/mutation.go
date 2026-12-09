@@ -25,6 +25,7 @@ import (
 	"github.com/ppxb/miyabi/internal/ent/offlinedownload"
 	"github.com/ppxb/miyabi/internal/ent/panaccount"
 	"github.com/ppxb/miyabi/internal/ent/predicate"
+	"github.com/ppxb/miyabi/internal/ent/scancheckpoint"
 	"github.com/ppxb/miyabi/internal/ent/setting"
 	"github.com/ppxb/miyabi/internal/ent/storagesource"
 	"github.com/ppxb/miyabi/internal/ent/subscription"
@@ -55,6 +56,7 @@ const (
 	TypeMovie            = "Movie"
 	TypeOfflineDownload  = "OfflineDownload"
 	TypePanAccount       = "PanAccount"
+	TypeScanCheckpoint   = "ScanCheckpoint"
 	TypeSetting          = "Setting"
 	TypeStorageSource    = "StorageSource"
 	TypeSubscription     = "Subscription"
@@ -4909,30 +4911,32 @@ func (m *EmbyNotificationMutation) ResetEdge(name string) error {
 // FileMutation represents an operation that mutates the File nodes in the graph.
 type FileMutation struct {
 	config
-	op             Op
-	typ            string
-	id             *int
-	created_at     *time.Time
-	updated_at     *time.Time
-	file_id        *string
-	pick_code      *string
-	sha1           *string
-	name           *string
-	size           *int64
-	addsize        *int64
-	parent_id      *string
-	account_id     *string
-	root_id        *string
-	upload_time    *int64
-	addupload_time *int64
-	_path          *string
-	scan_id        *string
-	clearedFields  map[string]struct{}
-	movie          *int
-	clearedmovie   bool
-	done           bool
-	oldValue       func(context.Context) (*File, error)
-	predicates     []predicate.File
+	op                Op
+	typ               string
+	id                *int
+	created_at        *time.Time
+	updated_at        *time.Time
+	file_id           *string
+	is_folder         *bool
+	pick_code         *string
+	sha1              *string
+	name              *string
+	size              *int64
+	addsize           *int64
+	parent_id         *string
+	account_id        *string
+	root_id           *string
+	upload_time       *int64
+	addupload_time    *int64
+	_path             *string
+	scan_id           *string
+	sidecar_signature *string
+	clearedFields     map[string]struct{}
+	movie             *int
+	clearedmovie      bool
+	done              bool
+	oldValue          func(context.Context) (*File, error)
+	predicates        []predicate.File
 }
 
 var _ ent.Mutation = (*FileMutation)(nil)
@@ -5139,6 +5143,42 @@ func (m *FileMutation) OldFileID(ctx context.Context) (v string, err error) {
 // ResetFileID resets all changes to the "file_id" field.
 func (m *FileMutation) ResetFileID() {
 	m.file_id = nil
+}
+
+// SetIsFolder sets the "is_folder" field.
+func (m *FileMutation) SetIsFolder(b bool) {
+	m.is_folder = &b
+}
+
+// IsFolder returns the value of the "is_folder" field in the mutation.
+func (m *FileMutation) IsFolder() (r bool, exists bool) {
+	v := m.is_folder
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldIsFolder returns the old "is_folder" field's value of the File entity.
+// If the File object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *FileMutation) OldIsFolder(ctx context.Context) (v bool, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldIsFolder is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldIsFolder requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldIsFolder: %w", err)
+	}
+	return oldValue.IsFolder, nil
+}
+
+// ResetIsFolder resets all changes to the "is_folder" field.
+func (m *FileMutation) ResetIsFolder() {
+	m.is_folder = nil
 }
 
 // SetPickCode sets the "pick_code" field.
@@ -5541,6 +5581,42 @@ func (m *FileMutation) ResetScanID() {
 	m.scan_id = nil
 }
 
+// SetSidecarSignature sets the "sidecar_signature" field.
+func (m *FileMutation) SetSidecarSignature(s string) {
+	m.sidecar_signature = &s
+}
+
+// SidecarSignature returns the value of the "sidecar_signature" field in the mutation.
+func (m *FileMutation) SidecarSignature() (r string, exists bool) {
+	v := m.sidecar_signature
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldSidecarSignature returns the old "sidecar_signature" field's value of the File entity.
+// If the File object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *FileMutation) OldSidecarSignature(ctx context.Context) (v string, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldSidecarSignature is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldSidecarSignature requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldSidecarSignature: %w", err)
+	}
+	return oldValue.SidecarSignature, nil
+}
+
+// ResetSidecarSignature resets all changes to the "sidecar_signature" field.
+func (m *FileMutation) ResetSidecarSignature() {
+	m.sidecar_signature = nil
+}
+
 // SetMovieID sets the "movie_id" field.
 func (m *FileMutation) SetMovieID(i int) {
 	m.movie = &i
@@ -5651,7 +5727,7 @@ func (m *FileMutation) Type() string {
 // order to get all numeric fields that were incremented/decremented, call
 // AddedFields().
 func (m *FileMutation) Fields() []string {
-	fields := make([]string, 0, 14)
+	fields := make([]string, 0, 16)
 	if m.created_at != nil {
 		fields = append(fields, file.FieldCreatedAt)
 	}
@@ -5660,6 +5736,9 @@ func (m *FileMutation) Fields() []string {
 	}
 	if m.file_id != nil {
 		fields = append(fields, file.FieldFileID)
+	}
+	if m.is_folder != nil {
+		fields = append(fields, file.FieldIsFolder)
 	}
 	if m.pick_code != nil {
 		fields = append(fields, file.FieldPickCode)
@@ -5691,6 +5770,9 @@ func (m *FileMutation) Fields() []string {
 	if m.scan_id != nil {
 		fields = append(fields, file.FieldScanID)
 	}
+	if m.sidecar_signature != nil {
+		fields = append(fields, file.FieldSidecarSignature)
+	}
 	if m.movie != nil {
 		fields = append(fields, file.FieldMovieID)
 	}
@@ -5708,6 +5790,8 @@ func (m *FileMutation) Field(name string) (ent.Value, bool) {
 		return m.UpdatedAt()
 	case file.FieldFileID:
 		return m.FileID()
+	case file.FieldIsFolder:
+		return m.IsFolder()
 	case file.FieldPickCode:
 		return m.PickCode()
 	case file.FieldSha1:
@@ -5728,6 +5812,8 @@ func (m *FileMutation) Field(name string) (ent.Value, bool) {
 		return m.Path()
 	case file.FieldScanID:
 		return m.ScanID()
+	case file.FieldSidecarSignature:
+		return m.SidecarSignature()
 	case file.FieldMovieID:
 		return m.MovieID()
 	}
@@ -5745,6 +5831,8 @@ func (m *FileMutation) OldField(ctx context.Context, name string) (ent.Value, er
 		return m.OldUpdatedAt(ctx)
 	case file.FieldFileID:
 		return m.OldFileID(ctx)
+	case file.FieldIsFolder:
+		return m.OldIsFolder(ctx)
 	case file.FieldPickCode:
 		return m.OldPickCode(ctx)
 	case file.FieldSha1:
@@ -5765,6 +5853,8 @@ func (m *FileMutation) OldField(ctx context.Context, name string) (ent.Value, er
 		return m.OldPath(ctx)
 	case file.FieldScanID:
 		return m.OldScanID(ctx)
+	case file.FieldSidecarSignature:
+		return m.OldSidecarSignature(ctx)
 	case file.FieldMovieID:
 		return m.OldMovieID(ctx)
 	}
@@ -5796,6 +5886,13 @@ func (m *FileMutation) SetField(name string, value ent.Value) error {
 			return fmt.Errorf("unexpected type %T for field %s", value, name)
 		}
 		m.SetFileID(v)
+		return nil
+	case file.FieldIsFolder:
+		v, ok := value.(bool)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetIsFolder(v)
 		return nil
 	case file.FieldPickCode:
 		v, ok := value.(string)
@@ -5866,6 +5963,13 @@ func (m *FileMutation) SetField(name string, value ent.Value) error {
 			return fmt.Errorf("unexpected type %T for field %s", value, name)
 		}
 		m.SetScanID(v)
+		return nil
+	case file.FieldSidecarSignature:
+		v, ok := value.(string)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetSidecarSignature(v)
 		return nil
 	case file.FieldMovieID:
 		v, ok := value.(int)
@@ -5968,6 +6072,9 @@ func (m *FileMutation) ResetField(name string) error {
 	case file.FieldFileID:
 		m.ResetFileID()
 		return nil
+	case file.FieldIsFolder:
+		m.ResetIsFolder()
+		return nil
 	case file.FieldPickCode:
 		m.ResetPickCode()
 		return nil
@@ -5997,6 +6104,9 @@ func (m *FileMutation) ResetField(name string) error {
 		return nil
 	case file.FieldScanID:
 		m.ResetScanID()
+		return nil
+	case file.FieldSidecarSignature:
+		m.ResetSidecarSignature()
 		return nil
 	case file.FieldMovieID:
 		m.ResetMovieID()
@@ -6592,51 +6702,53 @@ func (m *MetadataCacheMutation) ResetEdge(name string) error {
 // MovieMutation represents an operation that mutates the Movie nodes in the graph.
 type MovieMutation struct {
 	config
-	op                Op
-	typ               string
-	id                *int
-	created_at        *time.Time
-	updated_at        *time.Time
-	code              *string
-	manual_code       *string
-	canonical_code    *string
-	title             *string
-	release_date      *time.Time
-	duration          *int
-	addduration       *int
-	director_id       *string
-	director_name     *string
-	maker_id          *string
-	maker_name        *string
-	series_id         *string
-	series_name       *string
-	rating            *float64
-	addrating         *float64
-	rating10          *float64
-	addrating10       *float64
-	cover             *string
-	poster            *string
-	fanarts           *[]string
-	appendfanarts     []string
-	metadata          **nfo.Movie
-	metadata_snapshot **domain.MetadataSnapshot
-	scrape_status     *movie.ScrapeStatus
-	clearedFields     map[string]struct{}
-	actors            map[int]struct{}
-	removedactors     map[int]struct{}
-	clearedactors     bool
-	tags              map[int]struct{}
-	removedtags       map[int]struct{}
-	clearedtags       bool
-	files             map[int]struct{}
-	removedfiles      map[int]struct{}
-	clearedfiles      bool
-	subtitles         map[int]struct{}
-	removedsubtitles  map[int]struct{}
-	clearedsubtitles  bool
-	done              bool
-	oldValue          func(context.Context) (*Movie, error)
-	predicates        []predicate.Movie
+	op                   Op
+	typ                  string
+	id                   *int
+	created_at           *time.Time
+	updated_at           *time.Time
+	code                 *string
+	manual_code          *string
+	canonical_code       *string
+	title                *string
+	release_date         *time.Time
+	duration             *int
+	addduration          *int
+	director_id          *string
+	director_name        *string
+	maker_id             *string
+	maker_name           *string
+	series_id            *string
+	series_name          *string
+	rating               *float64
+	addrating            *float64
+	rating10             *float64
+	addrating10          *float64
+	cover                *string
+	poster               *string
+	fanarts              *[]string
+	appendfanarts        []string
+	metadata             **nfo.Movie
+	metadata_snapshot    **domain.MetadataSnapshot
+	scrape_status        *movie.ScrapeStatus
+	clearedFields        map[string]struct{}
+	actors               map[int]struct{}
+	removedactors        map[int]struct{}
+	clearedactors        bool
+	tags                 map[int]struct{}
+	removedtags          map[int]struct{}
+	clearedtags          bool
+	files                map[int]struct{}
+	removedfiles         map[int]struct{}
+	clearedfiles         bool
+	subtitles            map[int]struct{}
+	removedsubtitles     map[int]struct{}
+	clearedsubtitles     bool
+	watch_history        *int
+	clearedwatch_history bool
+	done                 bool
+	oldValue             func(context.Context) (*Movie, error)
+	predicates           []predicate.Movie
 }
 
 var _ ent.Mutation = (*MovieMutation)(nil)
@@ -7991,6 +8103,45 @@ func (m *MovieMutation) ResetSubtitles() {
 	m.removedsubtitles = nil
 }
 
+// SetWatchHistoryID sets the "watch_history" edge to the WatchHistory entity by id.
+func (m *MovieMutation) SetWatchHistoryID(id int) {
+	m.watch_history = &id
+}
+
+// ClearWatchHistory clears the "watch_history" edge to the WatchHistory entity.
+func (m *MovieMutation) ClearWatchHistory() {
+	m.clearedwatch_history = true
+}
+
+// WatchHistoryCleared reports if the "watch_history" edge to the WatchHistory entity was cleared.
+func (m *MovieMutation) WatchHistoryCleared() bool {
+	return m.clearedwatch_history
+}
+
+// WatchHistoryID returns the "watch_history" edge ID in the mutation.
+func (m *MovieMutation) WatchHistoryID() (id int, exists bool) {
+	if m.watch_history != nil {
+		return *m.watch_history, true
+	}
+	return
+}
+
+// WatchHistoryIDs returns the "watch_history" edge IDs in the mutation.
+// Note that IDs always returns len(IDs) <= 1 for unique edges, and you should use
+// WatchHistoryID instead. It exists only for internal usage by the builders.
+func (m *MovieMutation) WatchHistoryIDs() (ids []int) {
+	if id := m.watch_history; id != nil {
+		ids = append(ids, *id)
+	}
+	return
+}
+
+// ResetWatchHistory resets all changes to the "watch_history" edge.
+func (m *MovieMutation) ResetWatchHistory() {
+	m.watch_history = nil
+	m.clearedwatch_history = false
+}
+
 // Where appends a list predicates to the MovieMutation builder.
 func (m *MovieMutation) Where(ps ...predicate.Movie) {
 	m.predicates = append(m.predicates, ps...)
@@ -8601,7 +8752,7 @@ func (m *MovieMutation) ResetField(name string) error {
 
 // AddedEdges returns all edge names that were set/added in this mutation.
 func (m *MovieMutation) AddedEdges() []string {
-	edges := make([]string, 0, 4)
+	edges := make([]string, 0, 5)
 	if m.actors != nil {
 		edges = append(edges, movie.EdgeActors)
 	}
@@ -8613,6 +8764,9 @@ func (m *MovieMutation) AddedEdges() []string {
 	}
 	if m.subtitles != nil {
 		edges = append(edges, movie.EdgeSubtitles)
+	}
+	if m.watch_history != nil {
+		edges = append(edges, movie.EdgeWatchHistory)
 	}
 	return edges
 }
@@ -8645,13 +8799,17 @@ func (m *MovieMutation) AddedIDs(name string) []ent.Value {
 			ids = append(ids, id)
 		}
 		return ids
+	case movie.EdgeWatchHistory:
+		if id := m.watch_history; id != nil {
+			return []ent.Value{*id}
+		}
 	}
 	return nil
 }
 
 // RemovedEdges returns all edge names that were removed in this mutation.
 func (m *MovieMutation) RemovedEdges() []string {
-	edges := make([]string, 0, 4)
+	edges := make([]string, 0, 5)
 	if m.removedactors != nil {
 		edges = append(edges, movie.EdgeActors)
 	}
@@ -8701,7 +8859,7 @@ func (m *MovieMutation) RemovedIDs(name string) []ent.Value {
 
 // ClearedEdges returns all edge names that were cleared in this mutation.
 func (m *MovieMutation) ClearedEdges() []string {
-	edges := make([]string, 0, 4)
+	edges := make([]string, 0, 5)
 	if m.clearedactors {
 		edges = append(edges, movie.EdgeActors)
 	}
@@ -8713,6 +8871,9 @@ func (m *MovieMutation) ClearedEdges() []string {
 	}
 	if m.clearedsubtitles {
 		edges = append(edges, movie.EdgeSubtitles)
+	}
+	if m.clearedwatch_history {
+		edges = append(edges, movie.EdgeWatchHistory)
 	}
 	return edges
 }
@@ -8729,6 +8890,8 @@ func (m *MovieMutation) EdgeCleared(name string) bool {
 		return m.clearedfiles
 	case movie.EdgeSubtitles:
 		return m.clearedsubtitles
+	case movie.EdgeWatchHistory:
+		return m.clearedwatch_history
 	}
 	return false
 }
@@ -8737,6 +8900,9 @@ func (m *MovieMutation) EdgeCleared(name string) bool {
 // if that edge is not defined in the schema.
 func (m *MovieMutation) ClearEdge(name string) error {
 	switch name {
+	case movie.EdgeWatchHistory:
+		m.ClearWatchHistory()
+		return nil
 	}
 	return fmt.Errorf("unknown Movie unique edge %s", name)
 }
@@ -8756,6 +8922,9 @@ func (m *MovieMutation) ResetEdge(name string) error {
 		return nil
 	case movie.EdgeSubtitles:
 		m.ResetSubtitles()
+		return nil
+	case movie.EdgeWatchHistory:
+		m.ResetWatchHistory()
 		return nil
 	}
 	return fmt.Errorf("unknown Movie edge %s", name)
@@ -10801,6 +10970,443 @@ func (m *PanAccountMutation) ClearEdge(name string) error {
 // It returns an error if the edge is not defined in the schema.
 func (m *PanAccountMutation) ResetEdge(name string) error {
 	return fmt.Errorf("unknown PanAccount edge %s", name)
+}
+
+// ScanCheckpointMutation represents an operation that mutates the ScanCheckpoint nodes in the graph.
+type ScanCheckpointMutation struct {
+	config
+	op            Op
+	typ           string
+	id            *int
+	directories   *[]byte
+	clearedFields map[string]struct{}
+	task          *int
+	clearedtask   bool
+	done          bool
+	oldValue      func(context.Context) (*ScanCheckpoint, error)
+	predicates    []predicate.ScanCheckpoint
+}
+
+var _ ent.Mutation = (*ScanCheckpointMutation)(nil)
+
+// scancheckpointOption allows management of the mutation configuration using functional options.
+type scancheckpointOption func(*ScanCheckpointMutation)
+
+// newScanCheckpointMutation creates new mutation for the ScanCheckpoint entity.
+func newScanCheckpointMutation(c config, op Op, opts ...scancheckpointOption) *ScanCheckpointMutation {
+	m := &ScanCheckpointMutation{
+		config:        c,
+		op:            op,
+		typ:           TypeScanCheckpoint,
+		clearedFields: make(map[string]struct{}),
+	}
+	for _, opt := range opts {
+		opt(m)
+	}
+	return m
+}
+
+// withScanCheckpointID sets the ID field of the mutation.
+func withScanCheckpointID(id int) scancheckpointOption {
+	return func(m *ScanCheckpointMutation) {
+		var (
+			err   error
+			once  sync.Once
+			value *ScanCheckpoint
+		)
+		m.oldValue = func(ctx context.Context) (*ScanCheckpoint, error) {
+			once.Do(func() {
+				if m.done {
+					err = errors.New("querying old values post mutation is not allowed")
+				} else {
+					value, err = m.Client().ScanCheckpoint.Get(ctx, id)
+				}
+			})
+			return value, err
+		}
+		m.id = &id
+	}
+}
+
+// withScanCheckpoint sets the old ScanCheckpoint of the mutation.
+func withScanCheckpoint(node *ScanCheckpoint) scancheckpointOption {
+	return func(m *ScanCheckpointMutation) {
+		m.oldValue = func(context.Context) (*ScanCheckpoint, error) {
+			return node, nil
+		}
+		m.id = &node.ID
+	}
+}
+
+// Client returns a new `ent.Client` from the mutation. If the mutation was
+// executed in a transaction (ent.Tx), a transactional client is returned.
+func (m ScanCheckpointMutation) Client() *Client {
+	client := &Client{config: m.config}
+	client.init()
+	return client
+}
+
+// Tx returns an `ent.Tx` for mutations that were executed in transactions;
+// it returns an error otherwise.
+func (m ScanCheckpointMutation) Tx() (*Tx, error) {
+	if _, ok := m.driver.(*txDriver); !ok {
+		return nil, errors.New("ent: mutation is not running in a transaction")
+	}
+	tx := &Tx{config: m.config}
+	tx.init()
+	return tx, nil
+}
+
+// ID returns the ID value in the mutation. Note that the ID is only available
+// if it was provided to the builder or after it was returned from the database.
+func (m *ScanCheckpointMutation) ID() (id int, exists bool) {
+	if m.id == nil {
+		return
+	}
+	return *m.id, true
+}
+
+// IDs queries the database and returns the entity ids that match the mutation's predicate.
+// That means, if the mutation is applied within a transaction with an isolation level such
+// as sql.LevelSerializable, the returned ids match the ids of the rows that will be updated
+// or updated by the mutation.
+func (m *ScanCheckpointMutation) IDs(ctx context.Context) ([]int, error) {
+	switch {
+	case m.op.Is(OpUpdateOne | OpDeleteOne):
+		id, exists := m.ID()
+		if exists {
+			return []int{id}, nil
+		}
+		fallthrough
+	case m.op.Is(OpUpdate | OpDelete):
+		return m.Client().ScanCheckpoint.Query().Where(m.predicates...).IDs(ctx)
+	default:
+		return nil, fmt.Errorf("IDs is not allowed on %s operations", m.op)
+	}
+}
+
+// SetTaskID sets the "task_id" field.
+func (m *ScanCheckpointMutation) SetTaskID(i int) {
+	m.task = &i
+}
+
+// TaskID returns the value of the "task_id" field in the mutation.
+func (m *ScanCheckpointMutation) TaskID() (r int, exists bool) {
+	v := m.task
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldTaskID returns the old "task_id" field's value of the ScanCheckpoint entity.
+// If the ScanCheckpoint object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *ScanCheckpointMutation) OldTaskID(ctx context.Context) (v int, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldTaskID is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldTaskID requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldTaskID: %w", err)
+	}
+	return oldValue.TaskID, nil
+}
+
+// ResetTaskID resets all changes to the "task_id" field.
+func (m *ScanCheckpointMutation) ResetTaskID() {
+	m.task = nil
+}
+
+// SetDirectories sets the "directories" field.
+func (m *ScanCheckpointMutation) SetDirectories(b []byte) {
+	m.directories = &b
+}
+
+// Directories returns the value of the "directories" field in the mutation.
+func (m *ScanCheckpointMutation) Directories() (r []byte, exists bool) {
+	v := m.directories
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldDirectories returns the old "directories" field's value of the ScanCheckpoint entity.
+// If the ScanCheckpoint object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *ScanCheckpointMutation) OldDirectories(ctx context.Context) (v []byte, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldDirectories is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldDirectories requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldDirectories: %w", err)
+	}
+	return oldValue.Directories, nil
+}
+
+// ResetDirectories resets all changes to the "directories" field.
+func (m *ScanCheckpointMutation) ResetDirectories() {
+	m.directories = nil
+}
+
+// ClearTask clears the "task" edge to the Task entity.
+func (m *ScanCheckpointMutation) ClearTask() {
+	m.clearedtask = true
+	m.clearedFields[scancheckpoint.FieldTaskID] = struct{}{}
+}
+
+// TaskCleared reports if the "task" edge to the Task entity was cleared.
+func (m *ScanCheckpointMutation) TaskCleared() bool {
+	return m.clearedtask
+}
+
+// TaskIDs returns the "task" edge IDs in the mutation.
+// Note that IDs always returns len(IDs) <= 1 for unique edges, and you should use
+// TaskID instead. It exists only for internal usage by the builders.
+func (m *ScanCheckpointMutation) TaskIDs() (ids []int) {
+	if id := m.task; id != nil {
+		ids = append(ids, *id)
+	}
+	return
+}
+
+// ResetTask resets all changes to the "task" edge.
+func (m *ScanCheckpointMutation) ResetTask() {
+	m.task = nil
+	m.clearedtask = false
+}
+
+// Where appends a list predicates to the ScanCheckpointMutation builder.
+func (m *ScanCheckpointMutation) Where(ps ...predicate.ScanCheckpoint) {
+	m.predicates = append(m.predicates, ps...)
+}
+
+// WhereP appends storage-level predicates to the ScanCheckpointMutation builder. Using this method,
+// users can use type-assertion to append predicates that do not depend on any generated package.
+func (m *ScanCheckpointMutation) WhereP(ps ...func(*sql.Selector)) {
+	p := make([]predicate.ScanCheckpoint, len(ps))
+	for i := range ps {
+		p[i] = ps[i]
+	}
+	m.Where(p...)
+}
+
+// Op returns the operation name.
+func (m *ScanCheckpointMutation) Op() Op {
+	return m.op
+}
+
+// SetOp allows setting the mutation operation.
+func (m *ScanCheckpointMutation) SetOp(op Op) {
+	m.op = op
+}
+
+// Type returns the node type of this mutation (ScanCheckpoint).
+func (m *ScanCheckpointMutation) Type() string {
+	return m.typ
+}
+
+// Fields returns all fields that were changed during this mutation. Note that in
+// order to get all numeric fields that were incremented/decremented, call
+// AddedFields().
+func (m *ScanCheckpointMutation) Fields() []string {
+	fields := make([]string, 0, 2)
+	if m.task != nil {
+		fields = append(fields, scancheckpoint.FieldTaskID)
+	}
+	if m.directories != nil {
+		fields = append(fields, scancheckpoint.FieldDirectories)
+	}
+	return fields
+}
+
+// Field returns the value of a field with the given name. The second boolean
+// return value indicates that this field was not set, or was not defined in the
+// schema.
+func (m *ScanCheckpointMutation) Field(name string) (ent.Value, bool) {
+	switch name {
+	case scancheckpoint.FieldTaskID:
+		return m.TaskID()
+	case scancheckpoint.FieldDirectories:
+		return m.Directories()
+	}
+	return nil, false
+}
+
+// OldField returns the old value of the field from the database. An error is
+// returned if the mutation operation is not UpdateOne, or the query to the
+// database failed.
+func (m *ScanCheckpointMutation) OldField(ctx context.Context, name string) (ent.Value, error) {
+	switch name {
+	case scancheckpoint.FieldTaskID:
+		return m.OldTaskID(ctx)
+	case scancheckpoint.FieldDirectories:
+		return m.OldDirectories(ctx)
+	}
+	return nil, fmt.Errorf("unknown ScanCheckpoint field %s", name)
+}
+
+// SetField sets the value of a field with the given name. It returns an error if
+// the field is not defined in the schema, or if the type mismatched the field
+// type.
+func (m *ScanCheckpointMutation) SetField(name string, value ent.Value) error {
+	switch name {
+	case scancheckpoint.FieldTaskID:
+		v, ok := value.(int)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetTaskID(v)
+		return nil
+	case scancheckpoint.FieldDirectories:
+		v, ok := value.([]byte)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetDirectories(v)
+		return nil
+	}
+	return fmt.Errorf("unknown ScanCheckpoint field %s", name)
+}
+
+// AddedFields returns all numeric fields that were incremented/decremented during
+// this mutation.
+func (m *ScanCheckpointMutation) AddedFields() []string {
+	var fields []string
+	return fields
+}
+
+// AddedField returns the numeric value that was incremented/decremented on a field
+// with the given name. The second boolean return value indicates that this field
+// was not set, or was not defined in the schema.
+func (m *ScanCheckpointMutation) AddedField(name string) (ent.Value, bool) {
+	switch name {
+	}
+	return nil, false
+}
+
+// AddField adds the value to the field with the given name. It returns an error if
+// the field is not defined in the schema, or if the type mismatched the field
+// type.
+func (m *ScanCheckpointMutation) AddField(name string, value ent.Value) error {
+	switch name {
+	}
+	return fmt.Errorf("unknown ScanCheckpoint numeric field %s", name)
+}
+
+// ClearedFields returns all nullable fields that were cleared during this
+// mutation.
+func (m *ScanCheckpointMutation) ClearedFields() []string {
+	return nil
+}
+
+// FieldCleared returns a boolean indicating if a field with the given name was
+// cleared in this mutation.
+func (m *ScanCheckpointMutation) FieldCleared(name string) bool {
+	_, ok := m.clearedFields[name]
+	return ok
+}
+
+// ClearField clears the value of the field with the given name. It returns an
+// error if the field is not defined in the schema.
+func (m *ScanCheckpointMutation) ClearField(name string) error {
+	return fmt.Errorf("unknown ScanCheckpoint nullable field %s", name)
+}
+
+// ResetField resets all changes in the mutation for the field with the given name.
+// It returns an error if the field is not defined in the schema.
+func (m *ScanCheckpointMutation) ResetField(name string) error {
+	switch name {
+	case scancheckpoint.FieldTaskID:
+		m.ResetTaskID()
+		return nil
+	case scancheckpoint.FieldDirectories:
+		m.ResetDirectories()
+		return nil
+	}
+	return fmt.Errorf("unknown ScanCheckpoint field %s", name)
+}
+
+// AddedEdges returns all edge names that were set/added in this mutation.
+func (m *ScanCheckpointMutation) AddedEdges() []string {
+	edges := make([]string, 0, 1)
+	if m.task != nil {
+		edges = append(edges, scancheckpoint.EdgeTask)
+	}
+	return edges
+}
+
+// AddedIDs returns all IDs (to other nodes) that were added for the given edge
+// name in this mutation.
+func (m *ScanCheckpointMutation) AddedIDs(name string) []ent.Value {
+	switch name {
+	case scancheckpoint.EdgeTask:
+		if id := m.task; id != nil {
+			return []ent.Value{*id}
+		}
+	}
+	return nil
+}
+
+// RemovedEdges returns all edge names that were removed in this mutation.
+func (m *ScanCheckpointMutation) RemovedEdges() []string {
+	edges := make([]string, 0, 1)
+	return edges
+}
+
+// RemovedIDs returns all IDs (to other nodes) that were removed for the edge with
+// the given name in this mutation.
+func (m *ScanCheckpointMutation) RemovedIDs(name string) []ent.Value {
+	return nil
+}
+
+// ClearedEdges returns all edge names that were cleared in this mutation.
+func (m *ScanCheckpointMutation) ClearedEdges() []string {
+	edges := make([]string, 0, 1)
+	if m.clearedtask {
+		edges = append(edges, scancheckpoint.EdgeTask)
+	}
+	return edges
+}
+
+// EdgeCleared returns a boolean which indicates if the edge with the given name
+// was cleared in this mutation.
+func (m *ScanCheckpointMutation) EdgeCleared(name string) bool {
+	switch name {
+	case scancheckpoint.EdgeTask:
+		return m.clearedtask
+	}
+	return false
+}
+
+// ClearEdge clears the value of the edge with the given name. It returns an error
+// if that edge is not defined in the schema.
+func (m *ScanCheckpointMutation) ClearEdge(name string) error {
+	switch name {
+	case scancheckpoint.EdgeTask:
+		m.ClearTask()
+		return nil
+	}
+	return fmt.Errorf("unknown ScanCheckpoint unique edge %s", name)
+}
+
+// ResetEdge resets all changes to the edge with the given name in this mutation.
+// It returns an error if the edge is not defined in the schema.
+func (m *ScanCheckpointMutation) ResetEdge(name string) error {
+	switch name {
+	case scancheckpoint.EdgeTask:
+		m.ResetTask()
+		return nil
+	}
+	return fmt.Errorf("unknown ScanCheckpoint edge %s", name)
 }
 
 // SettingMutation represents an operation that mutates the Setting nodes in the graph.
@@ -14921,26 +15527,28 @@ func (m *TagMutation) ResetEdge(name string) error {
 // TaskMutation represents an operation that mutates the Task nodes in the graph.
 type TaskMutation struct {
 	config
-	op             Op
-	typ            string
-	id             *int
-	created_at     *time.Time
-	updated_at     *time.Time
-	_type          *string
-	status         *task.Status
-	payload        *jsontext.Value
-	appendpayload  jsontext.Value
-	progress       *int
-	addprogress    *int
-	retry_count    *int
-	addretry_count *int
-	retry_at       *time.Time
-	resource_key   *string
-	error          *string
-	clearedFields  map[string]struct{}
-	done           bool
-	oldValue       func(context.Context) (*Task, error)
-	predicates     []predicate.Task
+	op                     Op
+	typ                    string
+	id                     *int
+	created_at             *time.Time
+	updated_at             *time.Time
+	_type                  *string
+	status                 *task.Status
+	payload                *jsontext.Value
+	appendpayload          jsontext.Value
+	progress               *int
+	addprogress            *int
+	retry_count            *int
+	addretry_count         *int
+	retry_at               *time.Time
+	resource_key           *string
+	error                  *string
+	clearedFields          map[string]struct{}
+	scan_checkpoint        *int
+	clearedscan_checkpoint bool
+	done                   bool
+	oldValue               func(context.Context) (*Task, error)
+	predicates             []predicate.Task
 }
 
 var _ ent.Mutation = (*TaskMutation)(nil)
@@ -15482,6 +16090,45 @@ func (m *TaskMutation) ResetError() {
 	delete(m.clearedFields, task.FieldError)
 }
 
+// SetScanCheckpointID sets the "scan_checkpoint" edge to the ScanCheckpoint entity by id.
+func (m *TaskMutation) SetScanCheckpointID(id int) {
+	m.scan_checkpoint = &id
+}
+
+// ClearScanCheckpoint clears the "scan_checkpoint" edge to the ScanCheckpoint entity.
+func (m *TaskMutation) ClearScanCheckpoint() {
+	m.clearedscan_checkpoint = true
+}
+
+// ScanCheckpointCleared reports if the "scan_checkpoint" edge to the ScanCheckpoint entity was cleared.
+func (m *TaskMutation) ScanCheckpointCleared() bool {
+	return m.clearedscan_checkpoint
+}
+
+// ScanCheckpointID returns the "scan_checkpoint" edge ID in the mutation.
+func (m *TaskMutation) ScanCheckpointID() (id int, exists bool) {
+	if m.scan_checkpoint != nil {
+		return *m.scan_checkpoint, true
+	}
+	return
+}
+
+// ScanCheckpointIDs returns the "scan_checkpoint" edge IDs in the mutation.
+// Note that IDs always returns len(IDs) <= 1 for unique edges, and you should use
+// ScanCheckpointID instead. It exists only for internal usage by the builders.
+func (m *TaskMutation) ScanCheckpointIDs() (ids []int) {
+	if id := m.scan_checkpoint; id != nil {
+		ids = append(ids, *id)
+	}
+	return
+}
+
+// ResetScanCheckpoint resets all changes to the "scan_checkpoint" edge.
+func (m *TaskMutation) ResetScanCheckpoint() {
+	m.scan_checkpoint = nil
+	m.clearedscan_checkpoint = false
+}
+
 // Where appends a list predicates to the TaskMutation builder.
 func (m *TaskMutation) Where(ps ...predicate.Task) {
 	m.predicates = append(m.predicates, ps...)
@@ -15810,19 +16457,28 @@ func (m *TaskMutation) ResetField(name string) error {
 
 // AddedEdges returns all edge names that were set/added in this mutation.
 func (m *TaskMutation) AddedEdges() []string {
-	edges := make([]string, 0, 0)
+	edges := make([]string, 0, 1)
+	if m.scan_checkpoint != nil {
+		edges = append(edges, task.EdgeScanCheckpoint)
+	}
 	return edges
 }
 
 // AddedIDs returns all IDs (to other nodes) that were added for the given edge
 // name in this mutation.
 func (m *TaskMutation) AddedIDs(name string) []ent.Value {
+	switch name {
+	case task.EdgeScanCheckpoint:
+		if id := m.scan_checkpoint; id != nil {
+			return []ent.Value{*id}
+		}
+	}
 	return nil
 }
 
 // RemovedEdges returns all edge names that were removed in this mutation.
 func (m *TaskMutation) RemovedEdges() []string {
-	edges := make([]string, 0, 0)
+	edges := make([]string, 0, 1)
 	return edges
 }
 
@@ -15834,25 +16490,42 @@ func (m *TaskMutation) RemovedIDs(name string) []ent.Value {
 
 // ClearedEdges returns all edge names that were cleared in this mutation.
 func (m *TaskMutation) ClearedEdges() []string {
-	edges := make([]string, 0, 0)
+	edges := make([]string, 0, 1)
+	if m.clearedscan_checkpoint {
+		edges = append(edges, task.EdgeScanCheckpoint)
+	}
 	return edges
 }
 
 // EdgeCleared returns a boolean which indicates if the edge with the given name
 // was cleared in this mutation.
 func (m *TaskMutation) EdgeCleared(name string) bool {
+	switch name {
+	case task.EdgeScanCheckpoint:
+		return m.clearedscan_checkpoint
+	}
 	return false
 }
 
 // ClearEdge clears the value of the edge with the given name. It returns an error
 // if that edge is not defined in the schema.
 func (m *TaskMutation) ClearEdge(name string) error {
+	switch name {
+	case task.EdgeScanCheckpoint:
+		m.ClearScanCheckpoint()
+		return nil
+	}
 	return fmt.Errorf("unknown Task unique edge %s", name)
 }
 
 // ResetEdge resets all changes to the edge with the given name in this mutation.
 // It returns an error if the edge is not defined in the schema.
 func (m *TaskMutation) ResetEdge(name string) error {
+	switch name {
+	case task.EdgeScanCheckpoint:
+		m.ResetScanCheckpoint()
+		return nil
+	}
 	return fmt.Errorf("unknown Task edge %s", name)
 }
 
@@ -16242,8 +16915,6 @@ type WatchHistoryMutation struct {
 	op            Op
 	typ           string
 	id            *int
-	movie_id      *int
-	addmovie_id   *int
 	file_id       *string
 	position      *float64
 	addposition   *float64
@@ -16252,6 +16923,8 @@ type WatchHistoryMutation struct {
 	settings      **domain.PlaybackSettings
 	watched_at    *time.Time
 	clearedFields map[string]struct{}
+	movie         *int
+	clearedmovie  bool
 	done          bool
 	oldValue      func(context.Context) (*WatchHistory, error)
 	predicates    []predicate.WatchHistory
@@ -16357,13 +17030,12 @@ func (m *WatchHistoryMutation) IDs(ctx context.Context) ([]int, error) {
 
 // SetMovieID sets the "movie_id" field.
 func (m *WatchHistoryMutation) SetMovieID(i int) {
-	m.movie_id = &i
-	m.addmovie_id = nil
+	m.movie = &i
 }
 
 // MovieID returns the value of the "movie_id" field in the mutation.
 func (m *WatchHistoryMutation) MovieID() (r int, exists bool) {
-	v := m.movie_id
+	v := m.movie
 	if v == nil {
 		return
 	}
@@ -16387,28 +17059,9 @@ func (m *WatchHistoryMutation) OldMovieID(ctx context.Context) (v int, err error
 	return oldValue.MovieID, nil
 }
 
-// AddMovieID adds i to the "movie_id" field.
-func (m *WatchHistoryMutation) AddMovieID(i int) {
-	if m.addmovie_id != nil {
-		*m.addmovie_id += i
-	} else {
-		m.addmovie_id = &i
-	}
-}
-
-// AddedMovieID returns the value that was added to the "movie_id" field in this mutation.
-func (m *WatchHistoryMutation) AddedMovieID() (r int, exists bool) {
-	v := m.addmovie_id
-	if v == nil {
-		return
-	}
-	return *v, true
-}
-
 // ResetMovieID resets all changes to the "movie_id" field.
 func (m *WatchHistoryMutation) ResetMovieID() {
-	m.movie_id = nil
-	m.addmovie_id = nil
+	m.movie = nil
 }
 
 // SetFileID sets the "file_id" field.
@@ -16644,6 +17297,33 @@ func (m *WatchHistoryMutation) ResetWatchedAt() {
 	m.watched_at = nil
 }
 
+// ClearMovie clears the "movie" edge to the Movie entity.
+func (m *WatchHistoryMutation) ClearMovie() {
+	m.clearedmovie = true
+	m.clearedFields[watchhistory.FieldMovieID] = struct{}{}
+}
+
+// MovieCleared reports if the "movie" edge to the Movie entity was cleared.
+func (m *WatchHistoryMutation) MovieCleared() bool {
+	return m.clearedmovie
+}
+
+// MovieIDs returns the "movie" edge IDs in the mutation.
+// Note that IDs always returns len(IDs) <= 1 for unique edges, and you should use
+// MovieID instead. It exists only for internal usage by the builders.
+func (m *WatchHistoryMutation) MovieIDs() (ids []int) {
+	if id := m.movie; id != nil {
+		ids = append(ids, *id)
+	}
+	return
+}
+
+// ResetMovie resets all changes to the "movie" edge.
+func (m *WatchHistoryMutation) ResetMovie() {
+	m.movie = nil
+	m.clearedmovie = false
+}
+
 // Where appends a list predicates to the WatchHistoryMutation builder.
 func (m *WatchHistoryMutation) Where(ps ...predicate.WatchHistory) {
 	m.predicates = append(m.predicates, ps...)
@@ -16679,7 +17359,7 @@ func (m *WatchHistoryMutation) Type() string {
 // AddedFields().
 func (m *WatchHistoryMutation) Fields() []string {
 	fields := make([]string, 0, 6)
-	if m.movie_id != nil {
+	if m.movie != nil {
 		fields = append(fields, watchhistory.FieldMovieID)
 	}
 	if m.file_id != nil {
@@ -16797,9 +17477,6 @@ func (m *WatchHistoryMutation) SetField(name string, value ent.Value) error {
 // this mutation.
 func (m *WatchHistoryMutation) AddedFields() []string {
 	var fields []string
-	if m.addmovie_id != nil {
-		fields = append(fields, watchhistory.FieldMovieID)
-	}
 	if m.addposition != nil {
 		fields = append(fields, watchhistory.FieldPosition)
 	}
@@ -16814,8 +17491,6 @@ func (m *WatchHistoryMutation) AddedFields() []string {
 // was not set, or was not defined in the schema.
 func (m *WatchHistoryMutation) AddedField(name string) (ent.Value, bool) {
 	switch name {
-	case watchhistory.FieldMovieID:
-		return m.AddedMovieID()
 	case watchhistory.FieldPosition:
 		return m.AddedPosition()
 	case watchhistory.FieldDuration:
@@ -16829,13 +17504,6 @@ func (m *WatchHistoryMutation) AddedField(name string) (ent.Value, bool) {
 // type.
 func (m *WatchHistoryMutation) AddField(name string, value ent.Value) error {
 	switch name {
-	case watchhistory.FieldMovieID:
-		v, ok := value.(int)
-		if !ok {
-			return fmt.Errorf("unexpected type %T for field %s", value, name)
-		}
-		m.AddMovieID(v)
-		return nil
 	case watchhistory.FieldPosition:
 		v, ok := value.(float64)
 		if !ok {
@@ -16910,19 +17578,28 @@ func (m *WatchHistoryMutation) ResetField(name string) error {
 
 // AddedEdges returns all edge names that were set/added in this mutation.
 func (m *WatchHistoryMutation) AddedEdges() []string {
-	edges := make([]string, 0, 0)
+	edges := make([]string, 0, 1)
+	if m.movie != nil {
+		edges = append(edges, watchhistory.EdgeMovie)
+	}
 	return edges
 }
 
 // AddedIDs returns all IDs (to other nodes) that were added for the given edge
 // name in this mutation.
 func (m *WatchHistoryMutation) AddedIDs(name string) []ent.Value {
+	switch name {
+	case watchhistory.EdgeMovie:
+		if id := m.movie; id != nil {
+			return []ent.Value{*id}
+		}
+	}
 	return nil
 }
 
 // RemovedEdges returns all edge names that were removed in this mutation.
 func (m *WatchHistoryMutation) RemovedEdges() []string {
-	edges := make([]string, 0, 0)
+	edges := make([]string, 0, 1)
 	return edges
 }
 
@@ -16934,24 +17611,41 @@ func (m *WatchHistoryMutation) RemovedIDs(name string) []ent.Value {
 
 // ClearedEdges returns all edge names that were cleared in this mutation.
 func (m *WatchHistoryMutation) ClearedEdges() []string {
-	edges := make([]string, 0, 0)
+	edges := make([]string, 0, 1)
+	if m.clearedmovie {
+		edges = append(edges, watchhistory.EdgeMovie)
+	}
 	return edges
 }
 
 // EdgeCleared returns a boolean which indicates if the edge with the given name
 // was cleared in this mutation.
 func (m *WatchHistoryMutation) EdgeCleared(name string) bool {
+	switch name {
+	case watchhistory.EdgeMovie:
+		return m.clearedmovie
+	}
 	return false
 }
 
 // ClearEdge clears the value of the edge with the given name. It returns an error
 // if that edge is not defined in the schema.
 func (m *WatchHistoryMutation) ClearEdge(name string) error {
+	switch name {
+	case watchhistory.EdgeMovie:
+		m.ClearMovie()
+		return nil
+	}
 	return fmt.Errorf("unknown WatchHistory unique edge %s", name)
 }
 
 // ResetEdge resets all changes to the edge with the given name in this mutation.
 // It returns an error if the edge is not defined in the schema.
 func (m *WatchHistoryMutation) ResetEdge(name string) error {
+	switch name {
+	case watchhistory.EdgeMovie:
+		m.ResetMovie()
+		return nil
+	}
 	return fmt.Errorf("unknown WatchHistory edge %s", name)
 }

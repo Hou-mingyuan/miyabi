@@ -5,16 +5,25 @@ import "github.com/ppxb/miyabi/internal/domain"
 // merge combines confirmed results for the same film. No source is privileged:
 // single-value fields fill from the first source (in the caller's source order)
 // that has a value, and artwork keeps that same order. Actors are unioned across
-// providers (deduplicated by name) so every source contributes. plotFallback
-// reports whether a provider's plot may only fill in when no other source has one.
+// providers (deduplicated by name) so every source contributes. Preview galleries
+// come from one source because providers mirror the same images under different
+// URLs. plotFallback reports whether a provider's plot may only fill in when no
+// other source has one.
 func merge(results []domain.MovieMetadata, plotFallback func(string) bool) domain.MovieMetadata {
 	var result domain.MovieMetadata
 	result.Detail.FieldSources = make(map[string]string)
 	images := make(map[string]bool)
 	actors := make(map[string]int)
 	fallbackPlot, fallbackPlotSource := "", ""
-	for _, item := range results {
+	// Providers mirror the same gallery under different hosts, so a URL-keyed
+	// union still repeats every frame once per source. Keep the largest
+	// preview gallery from a single source; ties keep the earlier source.
+	previewSource := mostCompletePreviewSource(results)
+	for index, item := range results {
 		for _, image := range item.Images {
+			if image.Role == "preview" && index != previewSource {
+				continue
+			}
 			key := image.Role + ":" + image.URL
 			if image.URL == "" || images[key] {
 				continue
@@ -142,6 +151,21 @@ func merge(results []domain.MovieMetadata, plotFallback func(string) bool) domai
 			out.Tags = append(out.Tags, m.Tags...)
 			out.FieldSources["tags"] = provider
 		}
+		for _, magnet := range m.Magnets {
+			if magnet.Hash == "" {
+				continue
+			}
+			duplicate := false
+			for _, existing := range out.Magnets {
+				if existing.Hash == magnet.Hash {
+					duplicate = true
+					break
+				}
+			}
+			if !duplicate {
+				out.Magnets = append(out.Magnets, magnet)
+			}
+		}
 	}
 	if result.Detail.Plot == "" && fallbackPlot != "" {
 		result.Detail.Plot = fallbackPlot
@@ -149,4 +173,25 @@ func merge(results []domain.MovieMetadata, plotFallback func(string) bool) domai
 	}
 	result.Detail.HasPreview = len(result.Detail.PreviewImages) > 0 || result.Detail.PreviewVideo != ""
 	return result
+}
+
+// mostCompletePreviewSource returns the index of the result with the most
+// distinct preview images, preferring earlier results on ties.
+func mostCompletePreviewSource(results []domain.MovieMetadata) int {
+	best, bestCount := -1, 0
+	for index, item := range results {
+		seen := make(map[string]bool)
+		count := 0
+		for _, image := range item.Images {
+			if image.Role != "preview" || image.URL == "" || seen[image.URL] {
+				continue
+			}
+			seen[image.URL] = true
+			count++
+		}
+		if count > bestCount {
+			best, bestCount = index, count
+		}
+	}
+	return best
 }

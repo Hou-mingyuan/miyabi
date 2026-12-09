@@ -1,7 +1,6 @@
-import { useCanGoBack, useRouter } from '@tanstack/react-router'
-import { useState } from 'react'
+import { Link } from '@tanstack/react-router'
+import { useCallback, useEffect, useState } from 'react'
 import {
-  ArrowLeftIcon,
   CakeIcon,
   CalendarDaysIcon,
   CupSodaIcon,
@@ -14,48 +13,71 @@ import {
 } from 'lucide-react'
 
 import { useActorDetail } from '@/api/actors'
-import { imageURL } from '@/api/client'
+import { ActorAvatar } from '@/components/actor-avatar'
 import { AppPage } from '@/components/app-page'
 import { EmptyState } from '@/components/empty-state'
 import { ErrorState } from '@/components/error-state'
+import { ListPagination } from '@/components/list-pagination'
 import { MediaImage } from '@/components/media-image'
 import { MovieGridLayout } from '@/components/movie/movie-grid-layout'
 import { MovieGridSkeleton } from '@/components/movie/movie-grid-skeleton'
+import { PageBackButton } from '@/components/page-back-button'
 import { StatList } from '@/components/stat-list'
-import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Skeleton } from '@/components/ui/skeleton'
+import { totalPages } from '@/lib/pagination'
 import { LibraryMovieCard } from '@/features/library/movie-card'
 import { LazyLibraryPlayerDialog } from '@/features/library/player-dialog-lazy'
 import { FollowButton } from './follow-button'
 
 function ActorStats({ actor }: { actor: ReturnType<typeof useActorDetail>['data'] }) {
   if (!actor) return null
-  // Show the whole strip for actors with any data; missing fields use "-".
-  const text = (value?: string) => (value && value !== '-' ? value : '-')
+  // Show the whole strip for actors with any data; missing values use "—".
+  const text = (value?: string) => (value && value !== '-' ? value : '—')
   const stats: Array<{ label: string; value: string; icon: LucideIcon }> = [
     { label: '生日', value: text(actor.birthday), icon: CakeIcon },
-    { label: '身高', value: actor.height ? `${actor.height} cm` : '-', icon: RulerIcon },
+    { label: '身高', value: actor.height ? `${actor.height} cm` : '—', icon: RulerIcon },
     { label: '三围', value: text(actor.measurements), icon: PersonStandingIcon },
     { label: '罩杯', value: text(actor.cup_size), icon: CupSodaIcon },
     { label: '血型', value: text(actor.blood_type), icon: DropletIcon },
     { label: '出身', value: text(actor.nationality), icon: MapPinIcon },
     { label: '出道', value: text(actor.debut_date), icon: CalendarDaysIcon }
   ]
-  if (stats.every(stat => stat.value === '-')) return null
+  if (stats.every(stat => stat.value === '—')) return null
 
   return <StatList stats={stats} />
 }
 
-export function ActorDetailPage({ actorKey }: { actorKey: string }) {
-  const detail = useActorDetail(actorKey)
+export function ActorDetailPage({
+  actorKey,
+  page,
+  onPageChange
+}: {
+  actorKey: string
+  page: number
+  onPageChange: (page: number) => void
+}) {
+  const detail = useActorDetail(actorKey, page)
   const [playingId, setPlayingId] = useState<number | null>(null)
-  const router = useRouter()
-  const canGoBack = useCanGoBack()
+  const playMovie = useCallback((movieID: number) => setPlayingId(movieID), [])
+  const currentPage = detail.data
+    ? detail.data.films.total > 0
+      ? detail.data.films.page
+      : 1
+    : page
+
+  // BrowseMovies clamps to the last page; bring the URL back in sync once the
+  // server response arrives (placeholder data still describes the old page).
+  useEffect(() => {
+    if (!detail.data || detail.isPlaceholderData || detail.isFetching) return
+    if (currentPage !== page) onPageChange(currentPage)
+  }, [currentPage, detail.data, detail.isFetching, detail.isPlaceholderData, onPageChange, page])
+
   if (detail.isPending) {
     return (
       <AppPage>
+        <PageBackButton fallback="/actors" />
         <Skeleton className="h-4 w-24" />
         <div className="flex flex-col gap-4 sm:flex-row sm:items-center">
           <Skeleton className="size-32 rounded-full" />
@@ -83,17 +105,24 @@ export function ActorDetailPage({ actorKey }: { actorKey: string }) {
   if (detail.isError || !detail.data) {
     return (
       <AppPage>
+        <PageBackButton fallback="/actors" />
         <ErrorState
           message="无法读取演员，请检查后端服务后重试"
           onRetry={() => void detail.refetch()}
           retrying={detail.isFetching}
+          actions={
+            <Button variant="outline" size="sm" nativeButton={false} render={<Link to="/actors" />}>
+              返回演员列表
+            </Button>
+          }
         />
       </AppPage>
     )
   }
 
   const actor = detail.data
-  const films = actor.films?.movies ?? []
+  const films = actor.films.movies
+  const pageCount = totalPages(actor.films.total, actor.films.limit)
   const sourceLinks = actor.source_links?.length
     ? actor.source_links
     : actor.source_url
@@ -102,37 +131,17 @@ export function ActorDetailPage({ actorKey }: { actorKey: string }) {
 
   return (
     <AppPage>
-      <Button
-        type="button"
-        variant="ghost"
-        // History back keeps the catalog's search and page in the URL.
-        className="h-11 gap-2 self-start px-3 text-base"
-        onClick={() => {
-          if (canGoBack) router.history.back()
-          else void router.navigate({ to: '/actors', replace: true })
-        }}
-      >
-        <ArrowLeftIcon className="size-5" />
-        返回
-      </Button>
+      <PageBackButton fallback="/actors" />
 
       <div className="flex flex-col gap-4 sm:flex-row sm:items-center">
-        <Avatar className="size-32">
-          <AvatarFallback>{actor.name.slice(0, 1)}</AvatarFallback>
-          <AvatarImage
-            keepMounted
-            src={actor.avatar ? imageURL(actor.avatar) : undefined}
-            alt={actor.name}
-            className="absolute inset-0 data-error:invisible data-loading:invisible"
-          />
-        </Avatar>
+        <ActorAvatar className="size-32" name={actor.name} avatar={actor.avatar} />
         <div className="flex flex-col gap-2">
           <div className="flex flex-wrap items-center gap-2">
-            <h1 className="text-4xl font-bold">{actor.name}</h1>
+            <h1 className="text-3xl font-bold">{actor.name}</h1>
             {actor.enriching ? <Badge variant="secondary">后台补全中</Badge> : null}
             <FollowButton actorKey={actor.key} />
           </div>
-          {actor.aliases?.length ? (
+          {actor.aliases.length ? (
             <p className="text-sm text-muted-foreground">{actor.aliases.join(' / ')}</p>
           ) : null}
           <div className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
@@ -187,14 +196,20 @@ export function ActorDetailPage({ actorKey }: { actorKey: string }) {
 
       <h2 className="text-xl font-semibold">参演作品</h2>
       {films.length === 0 ? (
-        <EmptyState title="暂无参演作品" />
+        <EmptyState variant="inline" title="暂无参演作品" />
       ) : (
         <MovieGridLayout>
           {films.map(movie => (
-            <LibraryMovieCard key={movie.id} movie={movie} onPlay={() => setPlayingId(movie.id)} />
+            <LibraryMovieCard key={movie.id} movie={movie} onPlay={playMovie} />
           ))}
         </MovieGridLayout>
       )}
+      <ListPagination
+        page={currentPage}
+        totalPages={pageCount}
+        disabled={detail.isFetching}
+        onPageChange={onPageChange}
+      />
 
       <LazyLibraryPlayerDialog movieId={playingId} onClose={() => setPlayingId(null)} />
     </AppPage>

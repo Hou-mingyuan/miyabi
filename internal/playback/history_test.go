@@ -2,7 +2,9 @@ package playback
 
 import (
 	"context"
+	"fmt"
 	"testing"
+	"time"
 
 	"github.com/ppxb/miyabi/internal/database"
 	"github.com/ppxb/miyabi/internal/domain"
@@ -47,7 +49,7 @@ func TestWatchHistorySaveResumeAndClear(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = store.Close() })
 
-	film := store.Client.Movie.Create().SetCode("ABP-001").SetTitle("Title").SaveX(ctx)
+	film := store.Client.Movie.Create().SetCode("ABP-001").SetTitle("Title").SetRating(4.5).SaveX(ctx)
 	store.Client.File.Create().SetFileID("f1").SetName("ABP-001.mp4").SetSize(1024).
 		SetAccountID("100").SetRootID("10").SetMovieID(film.ID).ExecX(ctx)
 
@@ -85,10 +87,10 @@ func TestWatchHistorySaveResumeAndClear(t *testing.T) {
 	}
 
 	page, err := service.History(ctx, 1)
-	if err != nil || page.Total != 1 || len(page.Items) != 1 || page.Items[0].MovieID != film.ID {
+	if err != nil || len(page.Items) != 1 || page.Items[0].MovieID != film.ID {
 		t.Fatalf("history = %+v, %v", page, err)
 	}
-	if page.Items[0].Title != "Title" || page.Items[0].Code != "ABP-001" {
+	if page.Items[0].Title != "Title" || page.Items[0].Code != "ABP-001" || page.Items[0].Rating != 9 {
 		t.Fatalf("history item = %+v", page.Items[0])
 	}
 
@@ -96,7 +98,44 @@ func TestWatchHistorySaveResumeAndClear(t *testing.T) {
 	if err != nil || removed != 1 {
 		t.Fatalf("clear = %d, %v", removed, err)
 	}
-	if page, _ := service.History(ctx, 1); page.Total != 0 {
+	if page, _ := service.History(ctx, 1); len(page.Items) != 0 || page.Total != 0 {
 		t.Fatalf("history not cleared: %+v", page)
+	}
+}
+
+func TestWatchHistoryPaginationReportsTotal(t *testing.T) {
+	ctx := context.Background()
+	store, err := database.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	var newestID int
+	for i := range HistoryPageSize + 1 {
+		film := store.Client.Movie.Create().SetCode(fmt.Sprintf("ABP-%03d", i)).SetTitle("Title").SaveX(ctx)
+		newestID = film.ID
+		store.Client.WatchHistory.Create().
+			SetMovieID(film.ID).
+			SetWatchedAt(base.Add(time.Duration(i) * time.Second)).
+			SaveX(ctx)
+	}
+
+	service := &Service{database: store.Client}
+	first, err := service.History(ctx, 1)
+	if err != nil || len(first.Items) != HistoryPageSize || first.Total != HistoryPageSize+1 || first.Limit != HistoryPageSize {
+		t.Fatalf("first page = %d items, total=%d, limit=%d, %v", len(first.Items), first.Total, first.Limit, err)
+	}
+	second, err := service.History(ctx, 2)
+	if err != nil || len(second.Items) != 1 || second.Total != HistoryPageSize+1 || second.Limit != HistoryPageSize {
+		t.Fatalf("second page = %d items, total=%d, limit=%d, %v", len(second.Items), second.Total, second.Limit, err)
+	}
+
+	// Deleting the newest movie must shrink the total with the list.
+	store.Client.Movie.DeleteOneID(newestID).ExecX(ctx)
+	exact, err := service.History(ctx, 1)
+	if err != nil || len(exact.Items) != HistoryPageSize || exact.Total != HistoryPageSize || exact.Limit != HistoryPageSize {
+		t.Fatalf("exact page = %d items, total=%d, limit=%d, %v", len(exact.Items), exact.Total, exact.Limit, err)
 	}
 }

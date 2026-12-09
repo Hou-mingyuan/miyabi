@@ -3,6 +3,7 @@ package drive
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/ppxb/miyabi/internal/domain"
@@ -45,7 +46,7 @@ func (d *Drive) AccountStatusFor(ctx context.Context, accountID string) (Account
 		return session.client.Account(ctx, token)
 	})
 	if err != nil {
-		return AccountStatus{}, fmt.Errorf("get 115 account: %w", err)
+		return AccountStatus{}, fmt.Errorf("get pan account: %w", err)
 	}
 	status := AccountStatus{AccountID: account.ID, Provider: session.provider, Connected: true, Account: &account}
 	if record, err := d.accountRecord(ctx, accountID); err == nil && record.Directory.ID != "" && record.Directory.AccountID == account.ID {
@@ -57,13 +58,41 @@ func (d *Drive) AccountStatusFor(ctx context.Context, accountID string) (Account
 }
 
 func (d *Drive) cachedAccountStatus(accountID string) (AccountStatus, bool) {
+	status, fresh, ok := d.accountStatusSnapshot(accountID)
+	return status, ok && fresh
+}
+
+// accountStatusSnapshot returns a cached profile even after its TTL, so list
+// requests can serve it while a refresh runs in the background.
+func (d *Drive) accountStatusSnapshot(accountID string) (AccountStatus, bool, bool) {
 	d.statusMu.Lock()
 	defer d.statusMu.Unlock()
 	entry, ok := d.accountStatuses[accountID]
-	if !ok || d.now().Sub(entry.cachedAt) >= accountStatusTTL {
-		return AccountStatus{}, false
+	if !ok {
+		return AccountStatus{}, false, false
 	}
-	return entry.status, true
+	return entry.status, d.now().Sub(entry.cachedAt) < accountStatusTTL, true
+}
+
+// refreshAccountStatus reloads an expired cached profile without blocking the
+// list request that served the stale copy. Concurrent refreshes share one call.
+func (d *Drive) refreshAccountStatus(accountID string) {
+	done, ok := d.StartWork()
+	if !ok {
+		return
+	}
+	go func() {
+		defer done()
+		_, err, _ := d.accountRefresh.Do("status:"+accountID, func() (any, error) {
+			ctx, cancel := context.WithTimeout(context.Background(), upstreamTimeout)
+			defer cancel()
+			_, err := d.AccountStatusFor(ctx, accountID)
+			return nil, err
+		})
+		if err != nil {
+			slog.Warn("refresh pan account status", "account", accountID, "error", err)
+		}
+	}()
 }
 
 func (d *Drive) accountStatusCacheGeneration() uint64 {
@@ -88,6 +117,9 @@ func (d *Drive) invalidateAccountStatus(accountID string) {
 	d.statusMu.Unlock()
 }
 
+// FilesPageSize is the page size of a stored account's file listing.
+const FilesPageSize = 100
+
 // FilesFor lists a directory of a stored account.
 func (d *Drive) FilesFor(ctx context.Context, accountID, directoryID string, page int) (pan.FilePage, error) {
 	session, err := d.accountSessionFor(ctx, accountID)
@@ -95,7 +127,7 @@ func (d *Drive) FilesFor(ctx context.Context, accountID, directoryID string, pag
 		return pan.FilePage{}, err
 	}
 	return accountWithToken(ctx, session, func(token string) (pan.FilePage, error) {
-		return session.client.List(ctx, token, directoryID, (page-1)*100, 100)
+		return session.client.List(ctx, token, directoryID, (page-1)*FilesPageSize, FilesPageSize)
 	})
 }
 

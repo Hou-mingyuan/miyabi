@@ -1,5 +1,7 @@
 package domain
 
+import "slices"
+
 // MovieRef uniquely identifies a movie reference across different metadata sources.
 type MovieRef struct {
 	Refresh bool   `json:"refresh,omitempty"`
@@ -47,6 +49,22 @@ const (
 	ZoneAnime      Zone = "anime"
 )
 
+// movieZones lists the zones accepted by search, browse and tag filters.
+var movieZones = []Zone{ZoneCensored, ZoneUncensored, ZoneWestern, ZoneFC2, ZoneAnime}
+
+// mainCategories lists the JavDB main-category filter codes.
+var mainCategories = []string{"p", "m", "c", "s", "i", "v"}
+
+// IsMovieZone reports whether value is a supported movie zone.
+func IsMovieZone(value string) bool {
+	return slices.Contains(movieZones, Zone(value))
+}
+
+// IsMainCategory reports whether value is a supported JavDB main-category code.
+func IsMainCategory(value string) bool {
+	return slices.Contains(mainCategories, value)
+}
+
 // SearchOptions controls a movie search request.
 type SearchOptions struct {
 	Zone     Zone
@@ -58,6 +76,9 @@ type SearchOptions struct {
 
 // BrowseOptions controls a category browse request.
 type BrowseOptions struct {
+	// UseAccount allows the JavDB account token for category browsing only.
+	// Entity listings and the latest/upcoming views must stay anonymous.
+	UseAccount bool
 	// Zone filters category/tag browsing. Empty leaves the zone unspecified;
 	// entity movies always omit it.
 	Zone       Zone
@@ -101,6 +122,9 @@ type MovieDetail struct {
 	Zone          Zone             `json:"zone"`
 	ActorMovies   []MovieReference `json:"actor_movies"`
 	RelatedMovies []MovieReference `json:"related_movies"`
+	// Magnets is populated when a provider's detail page carries magnet links.
+	// It stays out of API payloads: magnets have their own endpoint and cache.
+	Magnets []Magnet `json:"-"`
 }
 
 // PreviewImage is one image returned for a movie preview gallery.
@@ -125,19 +149,6 @@ type Tag struct {
 	ID         string `json:"id"`
 	Name       string `json:"name"`
 	CategoryID string `json:"category_id"`
-}
-
-// TagOption is a content tag or a browse option such as year or resource type.
-type TagOption struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
-}
-
-// TagCategory groups the taxonomy returned by metadata providers.
-type TagCategory struct {
-	ID   string      `json:"id"`
-	Name string      `json:"name"`
-	Tags []TagOption `json:"tags"`
 }
 
 type Series struct {

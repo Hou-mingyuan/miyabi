@@ -19,6 +19,7 @@ export function describeApiError(error: unknown): string {
 }
 
 type QueryValue = string | number | readonly string[] | undefined
+type RequestOptions = Pick<RequestInit, 'keepalive'>
 
 export async function apiGet<T>(
   path: string,
@@ -37,8 +38,8 @@ export async function apiGet<T>(
   return request<T>(url.pathname + url.search, { signal })
 }
 
-export function apiPost<T>(path: string, body?: unknown): Promise<T> {
-  return requestJSON<T>(path, 'POST', body)
+export function apiPost<T>(path: string, body?: unknown, options?: RequestOptions): Promise<T> {
+  return requestJSON<T>(path, 'POST', body, options)
 }
 
 export function apiDelete<T>(path: string): Promise<T> {
@@ -58,19 +59,35 @@ export function notifyUnauthorized(): void {
 }
 
 // JavDB CDN hosts are not reachable from every browser network, so images go through the backend.
+const PREVIEW_PATH = /^\/api\/library\/movies\/\d+\/previews\/\d+(?:\?v=\d+(?:&thumb=1)?)?$/
+
 export function imageURL(source: string, width?: number) {
   if (source.startsWith('/api/library/artwork/')) return source
-  if (source.startsWith('/api/actors/')) return source
-  if (/^\/api\/library\/movies\/\d+\/previews\/\d+(?:\?v=\d+)?$/.test(source)) return source
+  if (source.startsWith('/api/actors/')) {
+    if (width && source.endsWith('/avatar')) {
+      return `${source}${source.includes('?') ? '&' : '?'}w=${width}`
+    }
+    return source
+  }
+  if (PREVIEW_PATH.test(source)) {
+    if (!width) return source
+    return `${source}${source.includes('?') ? '&' : '?'}w=${width}`
+  }
   // Invalidate the encoded image responses cached before the backend decoded them.
   return `/api/image?v=3&url=${encodeURIComponent(source)}${width ? `&w=${width}` : ''}`
 }
 
-function requestJSON<T>(path: string, method: 'POST' | 'PATCH' | 'PUT', body: unknown): Promise<T> {
+function requestJSON<T>(
+  path: string,
+  method: 'POST' | 'PATCH' | 'PUT',
+  body: unknown,
+  options?: RequestOptions
+): Promise<T> {
   return request<T>(path, {
     method,
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body)
+    body: JSON.stringify(body),
+    ...options
   })
 }
 
@@ -105,5 +122,6 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
     throw new ApiError(message, response.status, code)
   }
+  if (response.status === 204) return undefined as T
   return response.json() as Promise<T>
 }

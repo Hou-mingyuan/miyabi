@@ -58,7 +58,7 @@ export function MoviePreviewViewer({
   // Keep the active thumbnail in view without scrollIntoView, which would move the page as well.
   useEffect(() => {
     const strip = stripRef.current
-    const active = strip?.querySelector<HTMLElement>('[data-active="true"]')
+    const active = strip?.querySelector<HTMLElement>('[aria-current="true"]')
     if (!strip || !active) return
     const stripRect = strip.getBoundingClientRect()
     const activeRect = active.getBoundingClientRect()
@@ -85,12 +85,13 @@ export function MoviePreviewViewer({
       }}
     >
       <DialogContent
+        variant="fullscreen"
         showCloseButton={false}
         onKeyDown={handleKeyDown}
-        className="dark inset-0 flex max-w-none translate-x-0 translate-y-0 flex-col gap-0 rounded-none bg-background/70 p-0 text-foreground ring-0 backdrop-blur-2xl sm:max-w-none"
+        className="dark bg-background/70 backdrop-blur-2xl"
       >
         <div className="flex shrink-0 justify-end px-4 pt-4">
-          <Button variant="ghost" size="icon" onClick={onClose}>
+          <Button variant="ghost" size="icon" aria-label="关闭预览" onClick={onClose}>
             <XIcon />
           </Button>
         </div>
@@ -115,7 +116,8 @@ export function MoviePreviewViewer({
               <button
                 key={`${image.original}:${itemIndex}`}
                 type="button"
-                data-active={itemIndex === activeIndex ? 'true' : undefined}
+                aria-label={`查看预览图 ${itemIndex + 1}`}
+                aria-current={itemIndex === activeIndex ? 'true' : undefined}
                 onClick={() => onIndexChange(itemIndex)}
                 className={cn(
                   'group shrink-0 cursor-pointer rounded-xl p-1 transition-colors',
@@ -128,7 +130,7 @@ export function MoviePreviewViewer({
                     itemIndex === activeIndex ? 'opacity-100' : 'opacity-50 group-hover:opacity-100'
                   )}
                 >
-                  <MediaImage source={image.thumbnail || image.original} className="object-cover" />
+                  <MediaImage source={image.thumbnail || image.original} width={320} className="object-cover" />
                 </span>
               </button>
             ))}

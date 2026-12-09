@@ -77,7 +77,7 @@ func TestFetchAvatarIgnoresScrapedAndGalleryImages(t *testing.T) {
 	if err := svc.UpdateSettings(ctx, []domain.SourceToggle{{ID: "av-league", Enabled: true}, {ID: "minnano-av", Enabled: false}, {ID: "gfriends", Enabled: false}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.FetchAvatar(ctx, pid); !errors.Is(err, ErrNotFound) {
+	if _, err := svc.FetchAvatar(ctx, pid, 0); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("FetchAvatar err = %v, want ErrNotFound", err)
 	}
 }
@@ -95,8 +95,8 @@ func TestLinkProfilesGroupsSpellingsIntoCatalog(t *testing.T) {
 	if n := db.ActorProfile.Query().CountX(ctx); n != 2 {
 		t.Fatalf("profiles = %d, want 2", n)
 	}
-	if n := db.ActorAlias.Query().CountX(ctx); n != 3 {
-		t.Fatalf("aliases = %d, want 3", n)
+	if n := db.ActorAlias.Query().CountX(ctx); n != 2 {
+		t.Fatalf("aliases = %d, want 2", n)
 	}
 	if p1, p2 := pidOf(t, db, a1.ID), pidOf(t, db, a2.ID); p1 == 0 || p1 != p2 {
 		t.Fatalf("spellings not on one profile: %d, %d", p1, p2)
@@ -135,11 +135,11 @@ func TestCatalogPagesInSQL(t *testing.T) {
 
 	svc := New(db, nil, "", nil)
 	first, err := svc.Catalog(ctx, CatalogFilter{Page: 1, Limit: 2})
-	if err != nil || first.Total != 3 || !first.HasMore || len(first.Actors) != 2 || first.Actors[0].Name != "a" || first.Actors[1].Name != "b" {
+	if err != nil || first.Total != 3 || first.Limit != 2 || len(first.Actors) != 2 || first.Actors[0].Name != "a" || first.Actors[1].Name != "b" {
 		t.Fatalf("page 1 = %+v, %v", first, err)
 	}
 	second, err := svc.Catalog(ctx, CatalogFilter{Page: 2, Limit: 2})
-	if err != nil || second.HasMore || len(second.Actors) != 1 || second.Actors[0].Name != "c" {
+	if err != nil || second.Limit != 2 || len(second.Actors) != 1 || second.Actors[0].Name != "c" {
 		t.Fatalf("page 2 = %+v, %v", second, err)
 	}
 }
@@ -182,7 +182,7 @@ func TestCatalogFollowingWithoutSubscriptions(t *testing.T) {
 
 	following := true
 	page, err := New(db, nil, "", nil).Catalog(ctx, CatalogFilter{Following: &following, Page: 1, Limit: 10})
-	if err != nil || page.Total != 0 || len(page.Actors) != 0 || page.HasMore {
+	if err != nil || page.Total != 0 || len(page.Actors) != 0 || page.Limit != 10 {
 		t.Fatalf("following catalog = %+v, %v", page, err)
 	}
 }
@@ -338,6 +338,25 @@ func (p *countingProvider) Lookup(context.Context, string) (*Profile, error) {
 		return nil, p.err
 	}
 	return &Profile{Birthday: "2000-01-01"}, nil
+}
+
+// A profile whose only alias duplicates its display name must still return an
+// empty alias array; nil would serialize as JSON null and break the detail page.
+func TestDetailReturnsEmptyAliasesForDuplicateName(t *testing.T) {
+	ctx := t.Context()
+	db := openDB(t)
+	a := db.Actor.Create().SetProvider("fanza").SetSourceID("x1").SetName("Himari").SaveX(ctx)
+	db.Movie.Create().SetCode("TEST-001").AddActors(a).SaveX(ctx)
+	link(t, db, a)
+	pid := pidOf(t, db, a.ID)
+
+	detail, err := New(db, nil, "", nil).Detail(ctx, pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if detail.Aliases == nil || len(detail.Aliases) != 0 {
+		t.Fatalf("aliases = %#v, want non-nil empty slice", detail.Aliases)
+	}
 }
 
 // The detail page reads stored data only; it never waits on a provider.
@@ -731,6 +750,45 @@ func TestPendingProfileIDsRotatesQueue(t *testing.T) {
 	}
 }
 
+// Followed profiles start the batch but must not eat it: the rest of the window
+// still fills to a full batch, and the next round moves past the followed ones
+// until the cycle wraps.
+func TestPendingProfileIDsFollowedDoesNotRepeat(t *testing.T) {
+	ctx := t.Context()
+	db := openDB(t)
+	m := db.Movie.Create().SetCode("PENDING-FOLLOW").SaveX(ctx)
+	all := make([]int, 0, 50)
+	for i := range 50 {
+		profile := db.ActorProfile.Create().SetMatchKey("follow-" + strconv.Itoa(i)).
+			SetName("Follow " + strconv.Itoa(i)).SaveX(ctx)
+		db.Actor.Create().SetProvider("p").SetSourceID("f" + strconv.Itoa(i)).SetName(profile.Name).
+			SetProfileID(profile.ID).AddMovieIDs(m.ID).SaveX(ctx)
+		all = append(all, profile.ID)
+	}
+	followed := all[:3]
+
+	svc := New(db, nil, "", nil, &countingProvider{name: "minnano-av"})
+	first, err := svc.pendingProfileIDs(ctx, followed, allProviders, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(first) != enrichBatchSize || !slices.Equal(first[:3], followed) {
+		t.Fatalf("first batch = %v, want the followed profiles first and %d entries", first, enrichBatchSize)
+	}
+	second, err := svc.pendingProfileIDs(ctx, followed, allProviders, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(second) != enrichBatchSize {
+		t.Fatalf("second batch size = %d, want %d", len(second), enrichBatchSize)
+	}
+	for _, id := range followed {
+		if slices.Contains(second, id) {
+			t.Fatalf("second batch repeated followed profile %d: %v", id, second)
+		}
+	}
+}
+
 // A profile whose actors have no movies is not in the catalog and is not
 // enriched.
 func TestPendingProfileIDsRequiresMovieActors(t *testing.T) {
@@ -748,6 +806,31 @@ func TestPendingProfileIDsRequiresMovieActors(t *testing.T) {
 	}
 	if !slices.Equal(ids, []int{withMovie.ID}) {
 		t.Fatalf("pending ids = %v, want [%d]", ids, withMovie.ID)
+	}
+}
+
+// A profile that only misses the other queue's provider is left to that queue.
+func TestPendingProfileIDsSkipsOtherQueueProviders(t *testing.T) {
+	ctx := t.Context()
+	db := openDB(t)
+	a := db.Actor.Create().SetProvider("javdb").SetSourceID("x1").SetName("瀬戸環奈").SaveX(ctx)
+	db.Movie.Create().SetCode("TEST-001").AddActors(a).SaveX(ctx)
+	link(t, db, a)
+	pid := pidOf(t, db, a.ID)
+	db.ActorProfile.UpdateOneID(pid).SetEnrichedProviders("minnano-av").ExecX(ctx)
+
+	svc := New(db, nil, "", nil, &countingProvider{name: "av-league"}, &countingProvider{name: "minnano-av"})
+	if err := svc.UpdateSettings(ctx, []domain.SourceToggle{{ID: "av-league", Enabled: true}, {ID: "minnano-av", Enabled: true}, {ID: "gfriends", Enabled: false}}); err != nil {
+		t.Fatal(err)
+	}
+	quick := func(name string) bool { return name != "av-league" }
+	if ids, err := svc.pendingProfileIDs(ctx, nil, quick, true); err != nil || len(ids) != 0 {
+		t.Fatalf("quick pending ids = %v, %v, want none", ids, err)
+	}
+	slow := func(name string) bool { return name == "av-league" }
+	ids, err := svc.pendingProfileIDs(ctx, nil, slow, true)
+	if err != nil || !slices.Equal(ids, []int{pid}) {
+		t.Fatalf("slow pending ids = %v, %v, want [%d]", ids, err, pid)
 	}
 }
 
@@ -1141,7 +1224,7 @@ func TestFetchAvatarUsesProviderAvatarWithoutGFriends(t *testing.T) {
 		t.Fatal(err)
 	}
 	// av-league has only a gallery row, so the minnano avatar is used.
-	data, err := svc.FetchAvatar(ctx, pid)
+	data, err := svc.FetchAvatar(ctx, pid, 0)
 	if err != nil || string(data) != "/minnano-avatar.jpg" {
 		t.Fatalf("avatar = %q, err = %v", data, err)
 	}
@@ -1191,7 +1274,7 @@ func TestFetchAvatarPrefersGFriendsPortrait(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	data, err := svc.FetchAvatar(ctx, pid)
+	data, err := svc.FetchAvatar(ctx, pid, 0)
 	if err != nil || string(data) != "gfriends-avatar" {
 		t.Fatalf("avatar = %q, err = %v", data, err)
 	}
@@ -1241,7 +1324,7 @@ func TestFetchAvatarSkipsGFriendsPlaceholder(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	data, err := svc.FetchAvatar(ctx, pid)
+	data, err := svc.FetchAvatar(ctx, pid, 0)
 	if err != nil || string(data) != "provider-avatar" {
 		t.Fatalf("avatar = %q, err = %v", data, err)
 	}

@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"time"
 
 	"entgo.io/ent/dialect"
 	entsql "entgo.io/ent/dialect/sql"
@@ -35,6 +36,13 @@ func Open(ctx context.Context, dataDir string) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite database: %w", err)
 	}
+	// WAL allows concurrent readers with one writer. Bound the pool so scans and
+	// UI traffic cannot open an unbounded number of connections; recycle them
+	// periodically while keeping a warm idle set.
+	db.SetMaxOpenConns(8)
+	db.SetMaxIdleConns(8)
+	db.SetConnMaxLifetime(time.Hour)
+	db.SetConnMaxIdleTime(0)
 	if err := db.PingContext(ctx); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("ping sqlite database: %w", err)
@@ -51,6 +59,10 @@ func Open(ctx context.Context, dataDir string) (*Store, error) {
 		opts = append(opts, ent.Debug())
 	}
 	client := ent.NewClient(opts...)
+	if err := dropConflictingActorAliases(ctx, db); err != nil {
+		client.Close()
+		return nil, err
+	}
 	if err := client.Schema.Create(ctx); err != nil {
 		client.Close()
 		return nil, fmt.Errorf("initialize database schema: %w", err)
@@ -63,12 +75,39 @@ func Open(ctx context.Context, dataDir string) (*Store, error) {
 		client.Close()
 		return nil, fmt.Errorf("initialize database indexes: %w", err)
 	}
+	if err := createMovieActorIndex(ctx, db); err != nil {
+		client.Close()
+		return nil, fmt.Errorf("initialize join table indexes: %w", err)
+	}
 
 	return &Store{Client: client, db: db}, nil
 }
 
 func (store *Store) Close() error {
 	return store.Client.Close()
+}
+
+// dropConflictingActorAliases removes rows that cannot satisfy the unique
+// (actor, normalized) index and required foreign key in the current schema:
+// orphaned aliases and repeated spellings of one name on one profile.
+func dropConflictingActorAliases(ctx context.Context, db *sql.DB) error {
+	var exists int
+	if err := db.QueryRowContext(ctx,
+		`SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'actor_alias'`).Scan(&exists); err != nil {
+		return fmt.Errorf("inspect actor_alias table: %w", err)
+	}
+	if exists == 0 {
+		return nil
+	}
+	for _, statement := range []string{
+		`DELETE FROM actor_alias WHERE actor_profile_aliases IS NULL`,
+		`DELETE FROM actor_alias WHERE id NOT IN (SELECT min(id) FROM actor_alias GROUP BY actor_profile_aliases, normalized)`,
+	} {
+		if _, err := db.ExecContext(ctx, statement); err != nil {
+			return fmt.Errorf("remove conflicting actor aliases: %w", err)
+		}
+	}
+	return nil
 }
 
 // dropLegacyNameZhtColumns removes translation columns that are no longer part
@@ -107,6 +146,9 @@ func sqliteDSN(databasePath string) string {
 	query.Add("_pragma", "busy_timeout(5000)")
 	query.Add("_pragma", "foreign_keys(1)")
 	query.Add("_pragma", "journal_mode(WAL)")
+	// WAL with NORMAL stays durable across application crashes; only a power
+	// loss can roll back recent commits, without corrupting the database.
+	query.Add("_pragma", "synchronous(NORMAL)")
 	// Reserve the writer before a transaction reads. Scan transactions and
 	// offline task updates must not race while upgrading a WAL read snapshot.
 	query.Set("_txlock", "immediate")

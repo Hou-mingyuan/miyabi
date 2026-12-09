@@ -18,6 +18,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/ppxb/miyabi/internal/domain"
+	mediaimage "github.com/ppxb/miyabi/internal/image"
 )
 
 func readLogRecords(t *testing.T, data []byte) []map[string]any {
@@ -132,8 +133,12 @@ func TestImageLoggingPreservesSourceAndRedactsErrorURLs(t *testing.T) {
 				catalogue.err = domain.E(domain.KindUpstream, "图片下载失败", fmt.Errorf("Get %q: TLS handshake timeout", source))
 				wantStatus, wantBody = http.StatusBadGateway, `{"error":"图片下载失败"}`
 			}
+			images, err := mediaimage.NewCache(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
 			router := NewRouter(Dependencies{Logger: slog.New(slog.NewJSONHandler(&logs, nil)),
-				Access: NewAccessGateService("", ""), Catalogue: catalogue})
+				Access: NewAccessGateService("", ""), Catalogue: catalogue, Images: images})
 			query := "url=" + url.QueryEscape(source)
 			req := httptest.NewRequest(http.MethodGet, "/api/image?"+query, nil)
 			response := httptest.NewRecorder()
@@ -143,17 +148,61 @@ func TestImageLoggingPreservesSourceAndRedactsErrorURLs(t *testing.T) {
 			}
 			assertPrivateLogValuesAbsent(t, logs.String(), "private-user", "private-password", "image-secret", "nested-secret", "fragment-secret")
 			records := readLogRecords(t, logs.Bytes())
-			if len(records) != 1 {
-				t.Fatalf("request log count = %d, want 1", len(records))
-			}
 			if fail {
+				if len(records) != 1 {
+					t.Fatalf("request log count = %d, want 1", len(records))
+				}
 				value, _ := records[0]["error"].(string)
 				if !strings.Contains(value, "https://images.example/cover.jpg") || strings.Count(logs.String(), "TLS handshake timeout") != 1 ||
 					records[0]["cause"] != nil || records[0]["msg"] != "request failed" {
 					t.Fatalf("error diagnostics lost or duplicated: %v", records[0])
 				}
+			} else if len(records) != 0 {
+				t.Fatalf("successful image request was logged: %v", records)
 			}
 		})
+	}
+}
+
+func TestHighFrequencyAccessLogsSkipSuccessOnly(t *testing.T) {
+	var logs bytes.Buffer
+	router := gin.New()
+	router.Use(requestLoggingMiddleware(slog.New(slog.NewJSONHandler(&logs, nil))))
+	for _, route := range []string{"/api/image", "/api/library/artwork/:key", "/api/actors/:key/avatar", "/api/settings/logs"} {
+		router.GET(route, func(c *gin.Context) {
+			switch c.Query("mode") {
+			case "failure":
+				c.Status(http.StatusBadGateway)
+			case "notmodified":
+				c.Status(http.StatusNotModified)
+			case "error":
+				_ = c.Error(errors.New("late image error"))
+			default:
+				c.Status(http.StatusOK)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		mode string
+		want int
+	}{
+		{"success", 0},
+		{"notmodified", 0},
+		{"failure", 1},
+		{"error", 1},
+	} {
+		for _, path := range []string{"/api/image", "/api/library/artwork/cover", "/api/actors/abc/avatar", "/api/settings/logs"} {
+			logs.Reset()
+			target := path
+			if tc.mode != "success" {
+				target += "?mode=" + tc.mode
+			}
+			response := httptest.NewRecorder()
+			router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, target, nil))
+			if records := readLogRecords(t, logs.Bytes()); len(records) != tc.want {
+				t.Fatalf("%s mode=%s: log count = %d, want %d", path, tc.mode, len(records), tc.want)
+			}
+		}
 	}
 }
 

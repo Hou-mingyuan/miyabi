@@ -1,6 +1,6 @@
 import { useCallback, useMemo, useState } from 'react'
 
-import { useBrowseLibraryMovies, useLibraryFilterOptions } from '@/api/library'
+import { LIBRARY_PAGE_SIZE, useBrowseLibraryMovies, useLibraryFilterOptions } from '@/api/library'
 import { AppPage } from '@/components/app-page'
 import { EmptyState } from '@/components/empty-state'
 import { ErrorState } from '@/components/error-state'
@@ -8,6 +8,7 @@ import { ListPagination } from '@/components/list-pagination'
 import { MovieGridLayout } from '@/components/movie/movie-grid-layout'
 import { MovieGridSkeleton } from '@/components/movie/movie-grid-skeleton'
 import { PageHeader } from '@/components/page-header'
+import { totalPages } from '@/lib/pagination'
 import { LibraryMovieCard } from '@/features/library/movie-card'
 import { LazyLibraryPlayerDialog } from '@/features/library/player-dialog-lazy'
 import { MovieFilterBar } from '@/features/movies/filter-bar'
@@ -18,8 +19,6 @@ import {
 } from '@/features/movies/search'
 import type { MoviesFilter } from '@/features/movies/types'
 
-const PAGE_SIZE = 20
-
 export function MoviesPage({
   search,
   onSearchChange
@@ -28,26 +27,21 @@ export function MoviesPage({
   onSearchChange: (next: MoviesSearch, options?: { replace?: boolean }) => void
 }) {
   const [playingId, setPlayingId] = useState<number | null>(null)
+  const playMovie = useCallback((movieID: number) => setPlayingId(movieID), [])
   const options = useLibraryFilterOptions()
   const filters = useMemo(() => moviesFilterFromSearch(search), [search])
   const page = search.page ?? 1
-  const movies = useBrowseLibraryMovies({ ...filters, page, limit: PAGE_SIZE })
+  const movies = useBrowseLibraryMovies({ ...filters, page })
   const items = movies.data?.movies ?? []
-  const totalPages = Math.max(1, Math.ceil((movies.data?.total ?? 0) / PAGE_SIZE))
+  const pageCount = totalPages(movies.data?.total, movies.data?.limit ?? LIBRARY_PAGE_SIZE)
 
-  const handleFiltersChange = useCallback(
-    (next: MoviesFilter, options?: { replace?: boolean }) => {
-      onSearchChange({ ...moviesSearchFromFilter(next), page: undefined }, options)
-    },
-    [onSearchChange]
-  )
+  function handleFiltersChange(next: MoviesFilter, options?: { replace?: boolean }) {
+    onSearchChange({ ...moviesSearchFromFilter(next), page: undefined }, options)
+  }
 
-  const handlePageChange = useCallback(
-    (next: number) => {
-      onSearchChange({ ...moviesSearchFromFilter(filters), page: next > 1 ? next : undefined })
-    },
-    [filters, onSearchChange]
-  )
+  function handlePageChange(next: number) {
+    onSearchChange({ ...moviesSearchFromFilter(filters), page: next > 1 ? next : undefined })
+  }
 
   return (
     <AppPage>
@@ -56,7 +50,7 @@ export function MoviesPage({
       <MovieFilterBar options={options.data} value={filters} onChange={handleFiltersChange} />
 
       {movies.isPending ? (
-        <MovieGridSkeleton count={PAGE_SIZE} />
+        <MovieGridSkeleton count={LIBRARY_PAGE_SIZE} />
       ) : movies.isError ? (
         <ErrorState
           message="无法读取影片，请检查后端服务后重试"
@@ -69,17 +63,12 @@ export function MoviesPage({
         <>
           <MovieGridLayout>
             {items.map(movie => (
-              <LibraryMovieCard
-                key={movie.id}
-                movie={movie}
-                onPlay={() => setPlayingId(movie.id)}
-              />
+              <LibraryMovieCard key={movie.id} movie={movie} onPlay={playMovie} />
             ))}
           </MovieGridLayout>
           <ListPagination
             page={page}
-            totalPages={totalPages}
-            hasMore={movies.data?.has_more ?? false}
+            totalPages={pageCount}
             disabled={movies.isFetching}
             onPageChange={handlePageChange}
           />

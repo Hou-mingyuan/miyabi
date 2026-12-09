@@ -15,7 +15,7 @@ import (
 	"github.com/ppxb/miyabi/internal/pan"
 )
 
-// Sync polls active and pending 115 offline tasks for every mounted account and
+// Sync polls active and pending offline tasks for every mounted account and
 // updates their state in the database. The scheduler runs syncs serially;
 // per-magnet locks coordinate with submissions.
 func (service *Service) Sync(ctx context.Context) error {
@@ -125,7 +125,7 @@ func (service *Service) syncSource(ctx context.Context, source domain.LibrarySou
 			return len(wanted) > 0, nil
 		}); err != nil {
 			// Do not mark unseen tasks missing after an incomplete listing.
-			return errors.Join(append(syncErrors, fmt.Errorf("sync 115 offline tasks: %w", err))...)
+			return errors.Join(append(syncErrors, fmt.Errorf("sync offline tasks: %w", err))...)
 		}
 	}
 
@@ -134,10 +134,14 @@ func (service *Service) syncSource(ctx context.Context, source domain.LibrarySou
 			syncErrors = append(syncErrors, err)
 		}
 	}
-	if len(syncErrors) == 0 {
-		return service.recoverSource(ctx, source, cfg, prefs, cache)
+	// A single record's sync error must not freeze the account's recovery
+	// decisions: recoverSource works from persisted observations, so evaluate
+	// every task as last observed and report the sync errors alongside.
+	syncErr := errors.Join(syncErrors...)
+	if err := service.recoverSource(ctx, source, cfg, prefs, cache); err != nil {
+		syncErr = errors.Join(syncErr, err)
 	}
-	return errors.Join(syncErrors...)
+	return syncErr
 }
 
 // currentMountFor returns the account's currently stored mount when it still
@@ -154,7 +158,7 @@ func (service *Service) currentMountFor(ctx context.Context, record *ent.Offline
 	return &source, nil
 }
 
-// updateTask applies a 115 offline remote task state to a local offline task.
+// updateTask applies a remote offline task state to a local offline task.
 // The caller has already matched the remote task to the record by info hash.
 func (service *Service) updateTask(ctx context.Context, sess drive.Session, record *ent.OfflineDownload, remote pan.OfflineTask, prefs magnet.Preferences) error {
 	unlock, err := service.lockTask(ctx, record.ID)
@@ -164,10 +168,6 @@ func (service *Service) updateTask(ctx context.Context, sess drive.Session, reco
 	defer unlock()
 
 	notify := false
-	scanSource, err := service.currentMountFor(ctx, record)
-	if err != nil {
-		return err
-	}
 	err = sess.CommitAccount(ctx, func(tx *ent.Tx) error {
 		current, err := tx.OfflineDownload.Get(ctx, record.ID)
 		if err != nil {
@@ -191,18 +191,27 @@ func (service *Service) updateTask(ctx context.Context, sess drive.Session, reco
 				return nil
 			}
 			notify = true
+			// Resolved lazily for completions instead of once per synced
+			// record: the directory may have been replaced since the poll
+			// began, so the current mount must be confirmed at completion.
+			scanSource, err := service.currentMountFor(ctx, record)
+			if err != nil {
+				return err
+			}
 			return service.completeTask(ctx, tx, current, remote.FileID, scanSource)
 		case pan.OfflineStatusFailed:
 			status = offlinedownload.StatusFailed
 		default:
-			return fmt.Errorf("115 returned unknown offline status %d", remote.Status)
+			return fmt.Errorf("provider returned unknown offline status %d", remote.Status)
 		}
 		state := recovery(current, prefs)
 		now, progress := service.now(), rawProgress(remote)
 		if remote.ProgressUnknown {
 			progress, remote.Progress = state.Progress, current.Progress
 		}
-		if remote.ProgressUnknown || state.ObservedAt.IsZero() || now.Sub(state.ObservedAt) > observationGap || progress != state.Progress || remote.Status != state.RemoteStatus {
+		reset := remote.ProgressUnknown || state.ObservedAt.IsZero() || now.Sub(state.ObservedAt) > observationGap ||
+			progress != state.Progress || remote.Status != state.RemoteStatus
+		if reset {
 			state.ProgressAt, state.Stalled = now, false
 		}
 		state.ObservedAt, state.Progress, state.RemoteStatus = now, progress, remote.Status
@@ -217,6 +226,14 @@ func (service *Service) updateTask(ctx context.Context, sess drive.Session, reco
 		notify = current.Status != status || current.Progress != remote.Progress || current.Recovery != nil &&
 			(current.Recovery.Stalled != state.Stalled || current.Recovery.RemoteStatus != state.RemoteStatus ||
 				current.Error != nil && progress > current.Recovery.Progress)
+		// Nothing but the observation time changed and the persisted one is
+		// still fresh: skip the write instead of rewriting every running task
+		// on each sync tick. Observation is refreshed at observationRefresh so
+		// recoverSource keeps trusting ProgressAt.
+		if !reset && status == current.Status && remote.Progress == current.Progress &&
+			current.Recovery != nil && now.Sub(current.Recovery.ObservedAt) < observationRefresh {
+			return nil
+		}
 		return update.Exec(ctx)
 	})
 	if err != nil {

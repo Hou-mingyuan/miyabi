@@ -1,7 +1,11 @@
 package api
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"net/http"
+	"strconv"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 )
@@ -40,24 +44,33 @@ func bindURI[T any](c *gin.Context) (T, bool) {
 }
 
 // respond outputs value with HTTP 200 OK, or attaches err to context if non-nil.
+// A successful nil value returns 204.
 func respond(c *gin.Context, value any, err error) {
 	respondWithStatus(c, http.StatusOK, value, err)
 }
 
 // accepted outputs value with HTTP 202 Accepted, or attaches err to context if non-nil.
+// A successful nil value returns 204.
 func accepted(c *gin.Context, value any, err error) {
 	respondWithStatus(c, http.StatusAccepted, value, err)
 }
 
 // created outputs value with HTTP 201 Created, or attaches err to context if non-nil.
+// A successful nil value returns 204.
 func created(c *gin.Context, value any, err error) {
 	respondWithStatus(c, http.StatusCreated, value, err)
 }
 
-// respondWithStatus outputs value with the given status code, or attaches err to context if non-nil.
+// respondWithStatus outputs value with the given status code, attaches err to
+// context if non-nil, or returns 204 when a successful response has no content.
 func respondWithStatus(c *gin.Context, status int, value any, err error) {
 	if err != nil {
 		c.Error(err)
+		return
+	}
+	if value == nil {
+		c.Status(http.StatusNoContent)
+		c.Writer.WriteHeaderNow()
 		return
 	}
 	c.JSON(status, value)
@@ -69,4 +82,31 @@ func noStore() gin.HandlerFunc {
 		c.Header("Cache-Control", "no-store")
 		c.Next()
 	}
+}
+
+// writeCachedImage writes body with a content-hash ETag and a private
+// Cache-Control max-age, answering a matching If-None-Match with 304.
+func writeCachedImage(c *gin.Context, body []byte, contentType string, maxAge int) {
+	sum := sha256.Sum256(body)
+	etag := `"` + hex.EncodeToString(sum[:]) + `"`
+	c.Header("ETag", etag)
+	c.Header("Cache-Control", "private, max-age="+strconv.Itoa(maxAge))
+	if etagMatches(c.Request.Header.Values("If-None-Match"), etag) {
+		c.Status(http.StatusNotModified)
+		return
+	}
+	c.Data(http.StatusOK, contentType, body)
+}
+
+// etagMatches applies the weak comparison If-None-Match requires.
+func etagMatches(headers []string, etag string) bool {
+	for _, header := range headers {
+		for _, candidate := range strings.Split(header, ",") {
+			candidate = strings.TrimSpace(candidate)
+			if candidate == "*" || candidate == etag || strings.TrimPrefix(candidate, "W/") == etag {
+				return true
+			}
+		}
+	}
+	return false
 }

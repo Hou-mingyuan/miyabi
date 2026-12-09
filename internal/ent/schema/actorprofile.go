@@ -2,8 +2,10 @@ package schema
 
 import (
 	"entgo.io/ent"
+	"entgo.io/ent/dialect/entsql"
 	"entgo.io/ent/schema/edge"
 	"entgo.io/ent/schema/field"
+	"entgo.io/ent/schema/index"
 )
 
 // ActorProfile is the project-canonical actor identity, decoupled from any single
@@ -58,11 +60,18 @@ func (ActorProfile) Fields() []ent.Field {
 	}
 }
 
+func (ActorProfile) Indexes() []ent.Index {
+	return []ent.Index{
+		// Catalog pages order by name; id keeps the order stable for equal names.
+		index.Fields("name", "id"),
+	}
+}
+
 func (ActorProfile) Edges() []ent.Edge {
 	return []ent.Edge{
 		edge.From("sources", Actor.Type).
 			Ref("profile"),
-		edge.To("aliases", ActorAlias.Type),
+		edge.To("aliases", ActorAlias.Type).Annotations(entsql.OnDelete(entsql.Cascade)),
 		edge.To("images", ActorImage.Type),
 	}
 }

@@ -4,7 +4,6 @@ import (
 	"context"
 
 	"github.com/ppxb/miyabi/internal/domain"
-	"github.com/ppxb/miyabi/internal/javdb"
 	"github.com/ppxb/miyabi/internal/magnet"
 )
 
@@ -28,6 +27,13 @@ const (
 type Movie struct {
 	domain.Movie
 	ReleaseStatus ReleaseStatus `json:"release_status"`
+}
+
+// MoviePage is one browse page plus whether the full page suggests another
+// one exists.
+type MoviePage struct {
+	Movies  []Movie `json:"movies"`
+	HasMore bool    `json:"has_more"`
 }
 
 // MovieDetail represents a full movie page including recommendations and zone.
@@ -57,15 +63,12 @@ type MovieStateItem struct {
 	State     MovieState `json:"state"`
 }
 
-// JavDBClient supplies the primary catalogue and route management.
+// JavDBClient supplies the JavDB catalogue data used by the application.
 type JavDBClient interface {
 	Close()
 	Browse(context.Context, domain.BrowseOptions) ([]domain.Movie, error)
 	MovieDetail(context.Context, string) (domain.MovieDetail, error)
 	FetchMedia(context.Context, string) (domain.Media, error)
-	Tags(context.Context, domain.Zone) ([]domain.TagCategory, error)
-	ResolveMovieID(context.Context, string) (string, error)
-	Route() (javdb.RouteStatus, bool)
 }
 
 // JavBusSource supplements magnets without providing catalogue metadata.

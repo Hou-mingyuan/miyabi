@@ -66,6 +66,11 @@ func (goldenDiscover) Browse(context.Context, domain.BrowseOptions) ([]catalogue
 	}, nil
 }
 
+func (goldenDiscover) BrowsePage(ctx context.Context, options domain.BrowseOptions) (catalogue.MoviePage, error) {
+	movies, err := goldenDiscover{}.Browse(ctx, options)
+	return catalogue.MoviePage{Movies: movies, HasMore: false}, err
+}
+
 func (stub goldenDiscover) Search(context.Context, string, domain.SearchOptions) ([]catalogue.Movie, error) {
 	return stub.Browse(context.Background(), domain.BrowseOptions{})
 }
@@ -77,6 +82,11 @@ func (goldenDiscover) MovieDetail(context.Context, string) (catalogue.MovieDetai
 		ActorMovies:   []domain.MovieReference{{ID: "actor-movie-1", Code: "ABP-124", Thumbnail: "https://media.example/actor-movie.jpg"}},
 		RelatedMovies: []domain.MovieReference{{ID: "related-movie-1", Code: "SONE-001", Thumbnail: "https://media.example/related-movie.jpg"}},
 	}, nil
+}
+
+// The golden path uses an invalid code, so the catalogue fallback applies.
+func (goldenDiscover) DetailWithRecommendations(ctx context.Context, id, _ string) (catalogue.MovieDetail, error) {
+	return goldenDiscover{}.MovieDetail(ctx, id)
 }
 
 func (goldenDiscover) MovieStates(context.Context, []catalogue.MovieIdentity) ([]catalogue.MovieStateItem, error) {
@@ -98,10 +108,6 @@ func (goldenDiscover) MagnetsByCode(context.Context, string, string) ([]catalogu
 	}, nil
 }
 
-func (goldenDiscover) Tags(context.Context, domain.Zone) ([]domain.TagCategory, error) {
-	return []domain.TagCategory{{ID: "category-1", Name: "主題", Tags: []domain.TagOption{{ID: "tag-1", Name: "Tag"}, {ID: "tag-2", Name: "Other"}}}}, nil
-}
-
 type goldenLibrary struct {
 	LibraryManager
 }
@@ -115,7 +121,7 @@ func goldenTime() time.Time { return time.Date(2026, 9, 19, 12, 0, 0, 0, time.UT
 func (goldenLibrary) Movies(context.Context, int, int) (library.Page, error) {
 	source := goldenSource()
 	cover, poster := "/api/library/artwork/aa.jpg", "/api/library/artwork/bb.jpg"
-	return library.Page{Source: &source, Total: 2, Page: 1, HasMore: false, Movies: []library.Movie{
+	return library.Page{Source: &source, Total: 2, Page: 1, Limit: 20, Movies: []library.Movie{
 		{ID: 7, Code: "ABP-123", Title: "Localized title", Cover: &cover, Poster: &poster, Fanart: "/api/library/artwork/cc.jpg",
 			ReleaseDate: "2026-08-01", Duration: 120, Rating: 4.5,
 			Director: &library.Entity{ID: "director-1", Name: "Director"}, Maker: &library.Entity{ID: "maker-1", Name: "Maker"},
@@ -239,7 +245,6 @@ func TestResponseContractsMatchGoldenFiles(t *testing.T) {
 		{name: "discover_magnets", method: http.MethodGet, path: "/api/discover/movies/movie-exact/magnets?code=SSIS-001"},
 		{name: "discover_movie_states", method: http.MethodPost, path: "/api/discover/movie-states",
 			body: `{"movies":[{"id":"movie-exact","code":"ABP-123"},{"id":"movie-near","code":"ABP-124"},{"id":"movie-saving","code":"SONE-001"}]}`},
-		{name: "discover_tags", method: http.MethodGet, path: "/api/discover/tags?zone=censored"},
 		{name: "library_movies", method: http.MethodGet, path: "/api/library/movies"},
 		{name: "tasks", method: http.MethodGet, path: "/api/tasks"},
 		{name: "offline_tasks", method: http.MethodGet, path: "/api/offline/tasks"},

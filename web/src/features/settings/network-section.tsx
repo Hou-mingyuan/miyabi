@@ -1,8 +1,7 @@
-import { useMemo, useRef, useState } from 'react'
+import { useRef, useState } from 'react'
 import { GlobeIcon, SaveIcon } from 'lucide-react'
 import { toast } from 'sonner'
 
-import { describeApiError } from '@/api/client'
 import { type NetworkConfig, useNetworkConfig, useUpdateNetworkConfig } from '@/api/network'
 import { InlineError } from '@/components/error-state'
 import { Button } from '@/components/ui/button'
@@ -10,6 +9,7 @@ import { Input } from '@/components/ui/input'
 import { Spinner } from '@/components/ui/spinner'
 import { Switch } from '@/components/ui/switch'
 import { SettingRow, SettingsActions, SettingsLoading, SettingsSection } from './shared'
+import { useSettingsForm } from './use-settings-form'
 
 interface NetworkFormData {
   enabled: boolean
@@ -31,7 +31,7 @@ export function NetworkSection() {
           后端服务暂不可用，无法读取网络设置。请检查后端服务状态后刷新重试。
         </InlineError>
       ) : null}
-      {network.isPending ? <SettingsLoading /> : null}
+      {network.isPending ? <SettingsLoading rows={2} /> : null}
       {network.data ? (
         <NetworkForm
           key={resetToken}
@@ -47,23 +47,21 @@ function NetworkForm({ config, onSaved }: { config: NetworkConfig; onSaved: () =
   const updateConfig = useUpdateNetworkConfig()
   const inputRef = useRef<HTMLInputElement>(null)
 
-  const initial = useMemo(() => configToFormData(config), [config])
-  const [form, setForm] = useState<NetworkFormData>(initial)
+  const { initial, form, setForm, isDirty, updateField } = useSettingsForm(config, configToFormData)
+  const [urlError, setUrlError] = useState<string | null>(null)
 
-  const isDirty = form.enabled !== initial.enabled || form.url !== initial.url
   const disabled = updateConfig.isPending
 
-  function updateField<K extends keyof NetworkFormData>(key: K, value: NetworkFormData[K]) {
-    setForm(prev => ({ ...prev, [key]: value }))
-  }
-
   function handleToggle(checked: boolean) {
+    setUrlError(null)
     if (checked) {
       updateField('enabled', true)
       return
     }
 
     updateField('enabled', false)
+    if (!config.enabled) return
+
     updateConfig.mutate(
       { ...config, enabled: false },
       {
@@ -71,8 +69,7 @@ function NetworkForm({ config, onSaved }: { config: NetworkConfig; onSaved: () =
           toast.success('已关闭网络代理')
           onSaved()
         },
-        onError: error => {
-          toast.error(describeApiError(error))
+        onError: () => {
           setForm(initial)
         }
       }
@@ -82,10 +79,11 @@ function NetworkForm({ config, onSaved }: { config: NetworkConfig; onSaved: () =
   function handleSave() {
     const normalized = normalizeProxyInput(form.url)
     if (!normalized) {
-      toast.error('请填写代理地址以开启服务')
+      setUrlError('请填写代理地址以开启服务')
       inputRef.current?.focus()
       return
     }
+    setUrlError(null)
 
     updateConfig.mutate(
       { enabled: form.enabled, url: normalized },
@@ -95,9 +93,6 @@ function NetworkForm({ config, onSaved }: { config: NetworkConfig; onSaved: () =
             form.enabled ? (config.enabled ? '代理地址已保存' : '已开启网络代理') : '代理设置已保存'
           )
           onSaved()
-        },
-        onError: error => {
-          toast.error(describeApiError(error))
         }
       }
     )
@@ -116,14 +111,22 @@ function NetworkForm({ config, onSaved }: { config: NetworkConfig; onSaved: () =
 
       {form.enabled ? (
         <>
-          <SettingRow title="代理地址" description="支持 HTTP、HTTPS 与 SOCKS5 代理协议">
+          <SettingRow
+            title="代理地址"
+            description="支持 HTTP、HTTPS 与 SOCKS5 代理协议"
+            error={urlError}
+          >
             <Input
               ref={inputRef}
               autoFocus={!initial.enabled}
               value={form.url}
               placeholder="http://127.0.0.1:7890"
               disabled={disabled}
-              onChange={e => updateField('url', e.target.value)}
+              aria-invalid={Boolean(urlError)}
+              onChange={e => {
+                updateField('url', e.target.value)
+                setUrlError(null)
+              }}
             />
           </SettingRow>
 

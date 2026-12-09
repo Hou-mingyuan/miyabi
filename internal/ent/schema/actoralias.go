@@ -26,7 +26,10 @@ func (ActorAlias) Fields() []ent.Field {
 
 func (ActorAlias) Indexes() []ent.Index {
 	return []ent.Index{
-		index.Fields("normalized"),
+		index.Fields("normalized").Edges("actor").Unique(),
+		// Profile-scoped lookups start from the actor, which the unique
+		// index's normalized prefix does not cover.
+		index.Edges("actor"),
 	}
 }
 
@@ -34,6 +37,7 @@ func (ActorAlias) Edges() []ent.Edge {
 	return []ent.Edge{
 		edge.From("actor", ActorProfile.Type).
 			Ref("aliases").
-			Unique(),
+			Unique().
+			Required(),
 	}
 }

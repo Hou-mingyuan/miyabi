@@ -13,7 +13,6 @@ import (
 	"github.com/ppxb/miyabi/internal/database"
 	"github.com/ppxb/miyabi/internal/domain"
 	"github.com/ppxb/miyabi/internal/ent/setting"
-	"github.com/ppxb/miyabi/internal/javdb"
 	"github.com/ppxb/miyabi/internal/magnet"
 	"github.com/ppxb/miyabi/internal/nfo"
 	"github.com/ppxb/miyabi/internal/tasks"
@@ -51,7 +50,7 @@ func taskPayloadJSON(t testing.TB, value any) json.RawMessage {
 	return payload
 }
 
-func TestNewPersistsDeviceWithoutSelectingRoute(t *testing.T) {
+func TestNewPersistsDeviceUUID(t *testing.T) {
 	store, err := database.Open(t.Context(), t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -61,9 +60,6 @@ func TestNewPersistsDeviceWithoutSelectingRoute(t *testing.T) {
 	first, err := New(t.Context(), store.Client, nil, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
-	}
-	if status, active := first.javdb.Route(); active || status.Host != "" {
-		t.Fatalf("new service selected a route: %#v", status)
 	}
 	first.Close()
 
@@ -94,34 +90,6 @@ func TestNewPersistsDeviceWithoutSelectingRoute(t *testing.T) {
 	}
 	if secondDevice != firstDevice {
 		t.Fatalf("device UUID changed from %q to %q", firstDevice, secondDevice)
-	}
-}
-
-func TestNewRestoresPersistedRoute(t *testing.T) {
-	store, err := database.Open(t.Context(), t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
-	saved := persistedRoute{Host: "https://cached.example", LatencyMS: 125}
-	if err := database.SaveSetting(t.Context(), store.Client, javdbRouteSetting, saved); err != nil {
-		t.Fatal(err)
-	}
-	service, err := New(t.Context(), store.Client, nil, nil, nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer service.Close()
-	status, active := service.javdb.Route()
-	if !active || status.Host != saved.Host || status.Latency.Milliseconds() != saved.LatencyMS {
-		t.Fatalf("restored route = %#v", status)
-	}
-	if err := service.persistActiveRoute(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	restored, found, err := database.LoadSetting[persistedRoute](t.Context(), store.Client, javdbRouteSetting)
-	if err != nil || !found || restored != saved {
-		t.Fatalf("persisted route = %#v, found = %t, error = %v", restored, found, err)
 	}
 }
 
@@ -223,6 +191,76 @@ func TestMovieStatesUsesSourceIDBeforeCatalogueSpelling(t *testing.T) {
 	}
 }
 
+type pagedBrowseProvider struct {
+	pages map[int][]domain.Movie
+	calls []domain.BrowseOptions
+}
+
+func (p *pagedBrowseProvider) Close() {}
+
+func (p *pagedBrowseProvider) Browse(_ context.Context, options domain.BrowseOptions) ([]domain.Movie, error) {
+	p.calls = append(p.calls, options)
+	return p.pages[options.Page], nil
+}
+
+func (p *pagedBrowseProvider) MovieDetail(context.Context, string) (domain.MovieDetail, error) {
+	return domain.MovieDetail{}, nil
+}
+
+func (p *pagedBrowseProvider) FetchMedia(context.Context, string) (domain.Media, error) {
+	return domain.Media{}, nil
+}
+
+func TestServiceBrowsePageReportsHasMoreFromFullPage(t *testing.T) {
+	provider := &pagedBrowseProvider{pages: map[int][]domain.Movie{
+		1: {{ID: "movie-1", Code: "ABP-001"}, {ID: "movie-2", Code: "ABP-002"}},
+		2: {{ID: "movie-3", Code: "ABP-003"}, {ID: "movie-4", Code: "ABP-004"}},
+		3: {},
+	}}
+	service := newService(nil, provider, nil, nil, nil)
+
+	first, err := service.BrowsePage(t.Context(), domain.BrowseOptions{Page: 1, Limit: 2, Sort: "hit", Order: "desc"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(first.Movies) != 2 || !first.HasMore {
+		t.Fatalf("first page = %#v, want two movies and has_more", first)
+	}
+	if len(provider.calls) != 1 || provider.calls[0].Page != 1 || provider.calls[0].Limit != 2 {
+		t.Fatalf("unexpected browse calls: %#v", provider.calls)
+	}
+
+	// A full page keeps has_more even when it is the last one; the follow-up
+	// request then returns an empty page instead of probing ahead.
+	second, err := service.BrowsePage(t.Context(), domain.BrowseOptions{Page: 2, Limit: 2, Sort: "hit", Order: "desc"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(second.Movies) != 2 || !second.HasMore || len(provider.calls) != 2 {
+		t.Fatalf("second page = %#v, calls = %#v", second, provider.calls)
+	}
+
+	last, err := service.BrowsePage(t.Context(), domain.BrowseOptions{Page: 3, Limit: 2, Sort: "hit", Order: "desc"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(last.Movies) != 0 || last.HasMore || len(provider.calls) != 3 {
+		t.Fatalf("last page = %#v, calls = %#v", last, provider.calls)
+	}
+
+	partialProvider := &pagedBrowseProvider{pages: map[int][]domain.Movie{
+		1: {{ID: "movie-1", Code: "ABP-001"}},
+	}}
+	partialService := newService(nil, partialProvider, nil, nil, nil)
+	partial, err := partialService.BrowsePage(t.Context(), domain.BrowseOptions{Page: 1, Limit: 2, Sort: "hit", Order: "desc"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(partial.Movies) != 1 || partial.HasMore || len(partialProvider.calls) != 1 {
+		t.Fatalf("partial page = %#v, calls = %#v", partial, partialProvider.calls)
+	}
+}
+
 type stubProviderWithMagnets struct {
 	magnets []domain.Magnet
 	movies  []domain.Movie
@@ -243,15 +281,6 @@ func (s *stubProviderWithMagnets) Magnets(context.Context, string) ([]domain.Mag
 }
 func (s *stubProviderWithMagnets) FetchMedia(context.Context, string) (domain.Media, error) {
 	return domain.Media{}, nil
-}
-func (s *stubProviderWithMagnets) Tags(context.Context, domain.Zone) ([]domain.TagCategory, error) {
-	return nil, nil
-}
-func (s *stubProviderWithMagnets) ResolveMovieID(context.Context, string) (string, error) {
-	return "movie-1", nil
-}
-func (s *stubProviderWithMagnets) Route() (javdb.RouteStatus, bool) {
-	return javdb.RouteStatus{}, false
 }
 func (s *stubProviderWithMagnets) Name() string { return "javdb" }
 func (s *stubProviderWithMagnets) Find(ctx context.Context, ref domain.MovieRef) ([]domain.Magnet, error) {
@@ -397,57 +426,5 @@ func TestNewWithClientsHasNoJavDBMagnetSource(t *testing.T) {
 	magnets, err := service.MagnetsByCode(t.Context(), "SSIS-001", "")
 	if err != nil || len(magnets) != 0 {
 		t.Fatalf("JavDB must not be a magnet source: %+v %v", magnets, err)
-	}
-}
-
-type stubProviderWithRoute struct {
-	stubProviderWithMagnets
-	route javdb.RouteStatus
-}
-
-func (s *stubProviderWithRoute) Route() (javdb.RouteStatus, bool) {
-	return s.route, true
-}
-
-func TestCachedJavDBIgnoresPersistActiveRouteFailure(t *testing.T) {
-	store, err := database.Open(t.Context(), t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	provider := &stubProviderWithRoute{
-		route: javdb.RouteStatus{Host: "https://new-route.example"},
-	}
-	service, err := NewWithClients(t.Context(), store.Client, provider, nil, &stubLocalState{}, nil)
-	if err != nil {
-		store.Close()
-		t.Fatal(err)
-	}
-
-	// Close the DB store so any write in persistActiveRoute fails
-	store.Close()
-
-	cache := newResponseCache[string](2, time.Hour)
-	var loadCalls int
-	load := func(context.Context) (string, time.Duration, error) {
-		loadCalls++
-		return "test-result", 0, nil
-	}
-
-	val, err := cachedJavDB(t.Context(), service, cache, "key-1", load)
-	if err != nil {
-		t.Fatalf("cachedJavDB should succeed even if persistActiveRoute fails, got err: %v", err)
-	}
-	if val != "test-result" {
-		t.Fatalf("expected test-result, got %s", val)
-	}
-	if loadCalls != 1 {
-		t.Fatalf("expected 1 load call, got %d", loadCalls)
-	}
-
-	// Second request should hit cache and not invoke load again
-	val2, err := cachedJavDB(t.Context(), service, cache, "key-1", load)
-	if err != nil || val2 != "test-result" || loadCalls != 1 {
-		t.Fatalf("expected cached result without reload, got val=%s, calls=%d, err=%v", val2, loadCalls, err)
 	}
 }

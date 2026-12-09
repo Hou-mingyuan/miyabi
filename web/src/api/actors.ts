@@ -1,6 +1,13 @@
-import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import {
+  keepPreviousData,
+  queryOptions,
+  useMutation,
+  useQuery,
+  useQueryClient
+} from '@tanstack/react-query'
 
 import { apiGet, apiPost } from '@/api/client'
+import { actorKeys, subscriptionKeys } from '@/api/keys'
 import type { LibraryPage } from '@/api/library'
 
 export type ActorSource = {
@@ -22,7 +29,7 @@ export type ActorPage = {
   actors: ActorSummary[]
   total: number
   page: number
-  has_more: boolean
+  limit: number
 }
 
 export const ACTOR_PAGE_SIZE = 40
@@ -49,14 +56,7 @@ export type ActorDetail = ActorSummary & {
   source_links?: { provider: string; url: string }[]
 }
 
-export const actorKeys = {
-  all: ['actors'] as const,
-  catalog: (q: string, follow: string, page: number) =>
-    ['actors', 'catalog', q, follow, page] as const,
-  detail: (key: string) => ['actors', 'detail', key] as const,
-  // Actor pages embed library cards, so playback and subtitle changes refresh them.
-  details: ['actors', 'detail'] as const
-}
+export { actorKeys }
 
 // Rebuilds canonical profiles from the stored actor rows; it never re-scrapes
 // movies. The returned count is the number of profiles after the rebuild.
@@ -64,18 +64,23 @@ export function useRebuildActorIdentities() {
   const queryClient = useQueryClient()
   return useMutation({
     mutationFn: () => apiPost<{ profiles: number }>('/api/actors/rebuild'),
+    meta: { errorTitle: '重建演员数据失败' },
     // The rebuild clears actor follows too, so refresh both views even when the
     // request half-fails and the user retries.
     onSettled: () =>
       Promise.all([
         queryClient.invalidateQueries({ queryKey: actorKeys.all }),
-        queryClient.invalidateQueries({ queryKey: ['subscriptions'] })
+        queryClient.invalidateQueries({ queryKey: subscriptionKeys.all })
       ])
   })
 }
 
-export function useActorCatalog(params: { q?: string; follow?: ActorFollowFilter; page: number }) {
-  return useQuery({
+export function actorCatalogOptions(params: {
+  q?: string
+  follow?: ActorFollowFilter
+  page: number
+}) {
+  return queryOptions({
     queryKey: actorKeys.catalog(params.q ?? '', params.follow ?? '', params.page),
     placeholderData: keepPreviousData,
     queryFn: ({ signal }) =>
@@ -84,20 +89,30 @@ export function useActorCatalog(params: { q?: string; follow?: ActorFollowFilter
         {
           q: params.q,
           follow: params.follow,
-          page: params.page,
-          limit: ACTOR_PAGE_SIZE
+          page: params.page
         },
         signal
       )
   })
 }
 
-export function useActorDetail(key: string) {
-  return useQuery({
-    queryKey: actorKeys.detail(key),
-    queryFn: ({ signal }) => apiGet<ActorDetail>(`/api/actors/${key}`, undefined, signal),
+export function useActorCatalog(params: { q?: string; follow?: ActorFollowFilter; page: number }) {
+  return useQuery(actorCatalogOptions(params))
+}
+
+export function actorDetailOptions(key: string, page = 1) {
+  return queryOptions({
+    queryKey: actorKeys.detail(key, page),
+    // Keep the previous page for the same actor; never show another actor's data.
+    placeholderData: (previousData: ActorDetail | undefined, previousQuery) =>
+      previousQuery?.queryKey[2] === key ? previousData : undefined,
+    queryFn: ({ signal }) => apiGet<ActorDetail>(`/api/actors/${key}`, { page }, signal),
     // A background worker enriches the profile; poll until it finishes (the
     // backend then stops setting enriching).
     refetchInterval: query => (query.state.data?.enriching ? 10000 : false)
   })
+}
+
+export function useActorDetail(key: string, page = 1) {
+  return useQuery(actorDetailOptions(key, page))
 }

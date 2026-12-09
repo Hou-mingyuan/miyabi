@@ -2,9 +2,8 @@ package scan
 
 import (
 	"context"
-	"encoding/json"
+	"errors"
 	"fmt"
-	"log/slog"
 	"math/rand/v2"
 	"path"
 	"slices"
@@ -12,18 +11,22 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ppxb/miyabi/internal/database"
 	"github.com/ppxb/miyabi/internal/domain"
 	"github.com/ppxb/miyabi/internal/drive"
 	"github.com/ppxb/miyabi/internal/ent"
 	"github.com/ppxb/miyabi/internal/ent/file"
 	"github.com/ppxb/miyabi/internal/ent/movie"
+	"github.com/ppxb/miyabi/internal/ent/predicate"
 	"github.com/ppxb/miyabi/internal/export"
 	mediaimage "github.com/ppxb/miyabi/internal/image"
 	"github.com/ppxb/miyabi/internal/pan"
 	"github.com/ppxb/miyabi/internal/tasks"
 )
 
-// DefaultPacing provides ~2-3 req/s with 150ms jitter for 115 cold-start traversal.
+// DefaultPacing is an optional extra delay between scan pages. Transports
+// already throttle requests, so callers that need 115 risk-control pacing
+// should construct a longer cooldown pacer explicitly.
 func DefaultPacing(ctx context.Context) error {
 	delay := 350*time.Millisecond + time.Duration(rand.N(150))*time.Millisecond
 	select {
@@ -41,15 +44,14 @@ type Scanner struct {
 	images    *mediaimage.Cache
 	tasksSvc  *tasks.Service
 	exportMgr *export.Manager
-	pace      func(context.Context) error
-	notifier  export.MediaNotifier
+	// pace optionally delays pages for callers that need extra pacing; the
+	// drive transports throttle requests, so it stays nil unless provided.
+	pace     func(context.Context) error
+	notifier export.MediaNotifier
 }
 
 // New creates a new Scanner with the provided dependencies.
 func New(driveSvc *drive.Drive, db *ent.Client, images *mediaimage.Cache, tasksSvc *tasks.Service, exportMgr *export.Manager, pace func(context.Context) error) *Scanner {
-	if pace == nil {
-		pace = DefaultPacing
-	}
 	return &Scanner{
 		driveSvc:  driveSvc,
 		db:        db,
@@ -64,8 +66,8 @@ func (s *Scanner) SetMediaNotifier(notifier export.MediaNotifier) {
 	s.notifier = notifier
 }
 
-// Run executes a library scan job: it walks the media directories, matches NFOs
-// and videos, indexes movies and files, and enqueues metadata scraping.
+// Run executes a library scan job. Normal scans walk every directory; catalog
+// scans discover movie folders from the root and defer their file listing.
 func (s *Scanner) Run(ctx context.Context, job tasks.Job) error {
 	payload, err := tasks.DecodePayload[domain.ScanPayload](job.Payload)
 	if err != nil {
@@ -95,7 +97,9 @@ func (s *Scanner) Run(ctx context.Context, job tasks.Job) error {
 	isResume := payload.ScanID != ""
 	if !isResume {
 		payload.ScanID = uuid.NewString()
-		payload.Checkpoint = ""
+		if err := DeleteScanCheckpoint(ctx, s.db, job.ID); err != nil {
+			return err
+		}
 		payload.Scan = domain.ScanProgress{
 			Stage:                 "scanning",
 			CurrentPath:           source.Directory.Path,
@@ -110,6 +114,9 @@ func (s *Scanner) Run(ctx context.Context, job tasks.Job) error {
 	if payload.TargetID != "" {
 		return run.runTarget(ctx, isResume)
 	}
+	if payload.FolderCatalog {
+		return run.catalog(ctx)
+	}
 	return run.walk(ctx, Directory{ID: source.Directory.ID, Path: source.Directory.Path}, isResume)
 }
 
@@ -122,7 +129,11 @@ type scanRun struct {
 	directories []Directory
 	seen        map[string]bool
 	codes       map[string]bool
-	// Persist directory-start counters while its chunks commit independently.
+	// skippedDirectories holds already-indexed directories skipped by an
+	// incremental scan; their files are retained before reconciliation.
+	skippedDirectories []Directory
+	// Counters saved with the last checkpoint; chunk commits persist these so a
+	// restart never double-counts work the checkpoint will replay.
 	checkpointProgress *domain.ScanProgress
 }
 
@@ -243,24 +254,106 @@ func (r *scanRun) runTarget(ctx context.Context, isResume bool) error {
 	return r.walk(ctx, Directory{ID: info.ID, Path: r.payload.TargetPath}, isResume)
 }
 
-// resumeDirectories decodes the directories left by an interrupted scan. An
-// unreadable checkpoint restarts the walk from the source root instead of
-// resuming a partially decoded list that would skip directories.
-func resumeDirectories(ctx context.Context, checkpoint string) []Directory {
-	if checkpoint == "" {
+// checkpointEvery bounds how often a walk persists its resume point. A restart
+// re-indexes at most this many directories, and indexing the same directory
+// twice is already handled by the scan marker.
+const checkpointEvery = 25
+
+// retainBatchSize bounds how many skipped directories one retention UPDATE
+// covers. Each directory contributes a parent ID and a path predicate, keeping
+// every statement well below SQLite's bound-parameter limit.
+const retainBatchSize = 100
+
+// saveCheckpoint persists the directories remaining from next so a restart
+// resumes there instead of at the source root. The counters are snapshotted
+// here too: chunk commits keep rewriting the payload while later directories
+// are indexed, and their counters must match the checkpoint they carry.
+func (r *scanRun) saveCheckpoint(ctx context.Context, next int) error {
+	progress := r.payload.Scan
+	r.checkpointProgress = &progress
+	if err := SaveScanCheckpoint(ctx, r.scanner.db, r.taskID, *r.payload, r.directories[next:]); err != nil {
+		return err
+	}
+	if r.scanner.tasksSvc != nil {
+		r.scanner.tasksSvc.NotifyUI()
+	}
+	return nil
+}
+
+// indexedParentSet returns the parent IDs that already have indexed files for
+// this account and root. An incremental scan skips those directories without
+// listing them again.
+func (r *scanRun) indexedParentSet(ctx context.Context) (map[string]bool, error) {
+	query := r.scanner.db.File.Query().Where(database.LibraryFiles(r.payload.Source))
+	if r.payload.ScanID != "" {
+		// A resumed scan must re-list directories whose files only came from
+		// its own partial run; otherwise a half-written page could be skipped.
+		query = query.Where(file.ScanIDNEQ(r.payload.ScanID))
+	}
+	// Only the distinct parent IDs matter. Grouping in SQL avoids moving one
+	// row per indexed file into memory just to deduplicate it here.
+	var ids []string
+	if err := query.GroupBy(file.FieldParentID).Scan(ctx, &ids); err != nil {
+		return nil, err
+	}
+	parents := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		if id != "" {
+			parents[id] = true
+		}
+	}
+	return parents, nil
+}
+
+// retainSkippedDirectories marks files in already-indexed directories with the
+// current scan ID. Reconciliation uses that ID to distinguish retained files
+// from files deleted after the previous scan. Path prefixes cover files in
+// nested subdirectories that were never listed because their parent was
+// skipped.
+func (r *scanRun) retainSkippedDirectories(ctx context.Context) error {
+	if len(r.skippedDirectories) == 0 {
 		return nil
 	}
-	var directories []Directory
-	if err := json.Unmarshal([]byte(checkpoint), &directories); err != nil {
-		slog.WarnContext(ctx, "restarting scan from an unreadable checkpoint", "error", err)
+	directories := r.skippedDirectories
+	if err := r.withCommit(ctx, func(tx *ent.Tx) error {
+		for start := 0; start < len(directories); start += retainBatchSize {
+			batch := directories[start:min(start+retainBatchSize, len(directories))]
+			conditions := make([]predicate.File, 0, len(batch)*2)
+			for _, directory := range batch {
+				prefix := strings.TrimSuffix(directory.Path, "/") + "/"
+				conditions = append(conditions, file.ParentIDEQ(directory.ID), file.PathHasPrefix(prefix))
+			}
+			if _, err := tx.File.Update().
+				Where(database.LibraryFiles(r.payload.Source), file.Or(conditions...)).
+				SetScanID(r.payload.ScanID).
+				Save(ctx); err != nil {
+				return fmt.Errorf("retain skipped directories: %w", err)
+			}
+		}
 		return nil
+	}); err != nil {
+		return err
 	}
-	return directories
+	r.skippedDirectories = nil
+	return nil
+}
+
+// checkpoint yields to a pause. It prefers the queue's cached flag, so walking
+// every directory does not issue a settings query per directory.
+func (r *scanRun) checkpoint(ctx context.Context) error {
+	if r.scanner.tasksSvc != nil {
+		return r.scanner.tasksSvc.Checkpoint(ctx)
+	}
+	return tasks.Checkpoint(ctx, r.scanner.db)
 }
 
 func (r *scanRun) walk(ctx context.Context, start Directory, isResume bool) error {
 	r.seen = make(map[string]bool)
-	r.directories = resumeDirectories(ctx, r.payload.Checkpoint)
+	directories, err := LoadScanCheckpoint(ctx, r.scanner.db, r.taskID)
+	if err != nil {
+		return err
+	}
+	r.directories = directories
 	for _, d := range r.directories {
 		r.seen[d.ID] = true
 	}
@@ -278,29 +371,57 @@ func (r *scanRun) walk(ctx context.Context, start Directory, isResume bool) erro
 			r.codes[code] = true
 		}
 	}
+	var indexedParents map[string]bool
+	if r.payload.Incremental {
+		var err error
+		indexedParents, err = r.indexedParentSet(ctx)
+		if err != nil {
+			return fmt.Errorf("load indexed directories: %w", err)
+		}
+	}
 	for next := 0; next < len(r.directories); next++ {
 		directory := r.directories[next]
 		r.payload.Scan.CurrentPath = directory.Path
-		data, _ := json.Marshal(r.directories[next:])
-		r.payload.Checkpoint = string(data)
-		if err := ReportScan(ctx, r.scanner.db.Task, r.taskID, *r.payload, r.scanner.tasksSvc); err != nil {
+		// Pause checks are cheap and run for every directory; progress and
+		// checkpoint writes are throttled because the queue grows with the source.
+		if err := r.checkpoint(ctx); err != nil {
+			// Retain files skipped before this resume point, then persist the
+			// exact resume point before yielding to the pause.
+			if retainErr := r.retainSkippedDirectories(ctx); retainErr != nil {
+				return errors.Join(err, retainErr)
+			}
+			if saveErr := r.saveCheckpoint(ctx, next); saveErr != nil {
+				return errors.Join(err, saveErr)
+			}
 			return err
 		}
-		if err := tasks.Checkpoint(ctx, r.scanner.db); err != nil {
-			return err
+		if next%checkpointEvery == 0 {
+			if err := r.retainSkippedDirectories(ctx); err != nil {
+				return err
+			}
+			if err := r.saveCheckpoint(ctx, next); err != nil {
+				return err
+			}
 		}
-		progress := r.payload.Scan
-		r.checkpointProgress = &progress
+		// An incremental scan treats a directory with indexed files as already
+		// indexed; a full scan still traverses it and detects deletions or
+		// replacements.
+		if r.payload.Incremental && directory.ID != r.payload.Source.Directory.ID && indexedParents[directory.ID] {
+			r.skippedDirectories = append(r.skippedDirectories, directory)
+			r.payload.Scan.DirectoriesSkipped++
+			continue
+		}
 		if err := r.indexDirectory(ctx, directory); err != nil {
 			return err
 		}
-		r.checkpointProgress = nil
+	}
+	if err := r.retainSkippedDirectories(ctx); err != nil {
+		return err
 	}
 
-	r.payload.Checkpoint = ""
 	r.payload.Scan.Stage = "reconciling"
 	r.payload.Scan.CurrentPath = r.payload.Source.Directory.Path
-	if err := ReportScan(ctx, r.scanner.db.Task, r.taskID, *r.payload, r.scanner.tasksSvc); err != nil {
+	if err := FinishScanTraversal(ctx, r.scanner.db, r.taskID, *r.payload, r.scanner.tasksSvc); err != nil {
 		return err
 	}
 	if err := tasks.Checkpoint(ctx, r.scanner.db); err != nil {
@@ -311,7 +432,7 @@ func (r *scanRun) walk(ctx context.Context, start Directory, isResume bool) erro
 
 func (r *scanRun) indexDirectory(ctx context.Context, directory Directory) error {
 	var directoryVideos []Video
-	var sidecars []pan.File
+	var sidecars []pan.File // names only; cloud NFO contents are never downloaded
 
 	err := drive.WalkFilePages(ctx, func(offset int) (pan.FilePage, error) {
 		if r.scanner.pace != nil {
@@ -366,9 +487,6 @@ func (r *scanRun) indexDirectory(ctx context.Context, directory Directory) error
 		if err := applyKnownCodes(ctx, r.scanner.db, r.payload.Source.AccountID, directoryVideos, r.payload.OfflineTaskID == 0); err != nil {
 			return err
 		}
-	}
-	if err := ResolveNFOCodes(ctx, r.session, sidecars, directoryVideos); err != nil {
-		return err
 	}
 
 	// Save directory videos in chunks of 100.

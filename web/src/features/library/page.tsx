@@ -1,4 +1,5 @@
-import { useState } from 'react'
+import { Link } from '@tanstack/react-router'
+import { useCallback, useState } from 'react'
 
 import { useLibraryMovies, useRecentMovies, useTopRatedMovies } from '@/api/library'
 import { isTaskActive, useTasks, type LibrarySource } from '@/api/tasks'
@@ -6,8 +7,10 @@ import { AppPage } from '@/components/app-page'
 import { EmptyState } from '@/components/empty-state'
 import { ErrorState, InlineError } from '@/components/error-state'
 import { PageHeader } from '@/components/page-header'
+import { Button } from '@/components/ui/button'
 import { ContinueWatching } from '@/features/library/continue-watching'
 import { LibraryProgress } from '@/features/library/library-progress'
+import { EMPTY_MOVIES } from '@/features/library/movie-card'
 import { MovieShelfSection } from '@/features/library/movie-shelf-section'
 import { LazyLibraryPlayerDialog } from '@/features/library/player-dialog-lazy'
 import { useTaskConnection } from '@/features/tasks/task-events'
@@ -16,8 +19,13 @@ import { useActiveScan } from '@/features/tasks/use-active-scan'
 export function LibraryPage() {
   const library = useLibraryMovies(1)
   const recent = useRecentMovies()
-  const topRated = useTopRatedMovies(12)
+  const topRated = useTopRatedMovies()
   const [playingId, setPlayingId] = useState<number | null>(null)
+  const playMovie = useCallback((movieID: number) => setPlayingId(movieID), [])
+  const { refetch: refetchRecent } = recent
+  const { refetch: refetchTopRated } = topRated
+  const retryRecent = useCallback(() => void refetchRecent(), [refetchRecent])
+  const retryTopRated = useCallback(() => void refetchTopRated(), [refetchTopRated])
 
   return (
     <AppPage>
@@ -35,13 +43,25 @@ export function LibraryPage() {
         />
       ) : (
         <>
-          <ContinueWatching onPlay={setPlayingId} />
+          <ContinueWatching onPlay={playMovie} />
           <MovieShelfSection
             title="最近加入"
-            movies={recent.data?.movies ?? []}
-            onPlay={setPlayingId}
+            movies={recent.data?.movies ?? EMPTY_MOVIES}
+            isPending={recent.isPending}
+            isError={recent.isError}
+            onRetry={retryRecent}
+            retrying={recent.isFetching}
+            onPlay={playMovie}
           />
-          <MovieShelfSection title="高分影片" movies={topRated.data ?? []} onPlay={setPlayingId} />
+          <MovieShelfSection
+            title="高分影片"
+            movies={topRated.data ?? EMPTY_MOVIES}
+            isPending={topRated.isPending}
+            isError={topRated.isError}
+            onRetry={retryTopRated}
+            retrying={topRated.isFetching}
+            onPlay={playMovie}
+          />
           {!library.isPending && library.data?.total === 0 ? (
             <LibraryEmptyState source={library.data?.source} />
           ) : null}
@@ -70,7 +90,6 @@ function LibraryEmptyState({ source }: { source?: LibrarySource }) {
 
   return (
     <EmptyState
-      className="min-h-0 flex-1 py-12"
       title={
         !source
           ? '在设置 → 源管理中添加并登录存储源后，扫描入库'
@@ -79,6 +98,18 @@ function LibraryEmptyState({ source }: { source?: LibrarySource }) {
               ? `${latestScan?.rebuild ? '正在重建' : '正在同步'}，识别到的影片会陆续显示`
               : '连接中，等待更新媒体库进度'
             : '未识别到影片'
+      }
+      actions={
+        !source ? (
+          <Button
+            variant="outline"
+            size="sm"
+            nativeButton={false}
+            render={<Link to="/settings/sources" />}
+          >
+            去源管理
+          </Button>
+        ) : undefined
       }
     />
   )

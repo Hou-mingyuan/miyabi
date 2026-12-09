@@ -1,6 +1,5 @@
 import { DownloadIcon, EyeIcon, EyeOffIcon, Trash2Icon } from 'lucide-react'
-import { useScrollFade } from '@animate-ui/react/primitives/effects/scroll-fade'
-import { useRef, useState, type PropsWithChildren } from 'react'
+import { useState, type PropsWithChildren } from 'react'
 
 import { describeApiError } from '@/api/client'
 import {
@@ -15,6 +14,7 @@ import {
   type SubtitlePreview,
   type SubtitleTrack
 } from '@/api/subtitles'
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import { InlineError } from '@/components/error-state'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -90,7 +90,7 @@ export function SubtitleDialog({
           <DialogTitle>{movie.code} 的字幕</DialogTitle>
           <DialogDescription>预览确认内容与时长后再下载</DialogDescription>
         </DialogHeader>
-        <ScrollBody active={open}>
+        <ScrollBody>
           {showBody ? <SubtitleManager movieID={movie.id} /> : null}
         </ScrollBody>
       </DialogContent>
@@ -98,17 +98,10 @@ export function SubtitleDialog({
   )
 }
 
-/** Scrollable dialog body with the shared animated scroll fade; the header stays put. */
-function ScrollBody({ children, active }: PropsWithChildren<{ active: boolean }>) {
-  const ref = useRef<HTMLDivElement>(null)
-  // Disable the fade (and clear its mask) while closing, so the mask layer does
-  // not linger over the dialog's exit animation.
-  useScrollFade(ref, { enabled: active })
+/** Scrollable dialog body with the shared scroll fade; the header stays put. */
+function ScrollBody({ children }: PropsWithChildren) {
   return (
-    <div
-      ref={ref}
-      className="-mx-4 no-scrollbar min-h-0 flex-1 overflow-y-auto overscroll-contain px-4"
-    >
+    <div className="scroll-fade-y -mx-4 no-scrollbar min-h-0 flex-1 overflow-y-auto overscroll-contain px-4">
       {children}
     </div>
   )
@@ -121,6 +114,7 @@ function SubtitleManager({ movieID }: { movieID: number }) {
   const save = useSaveSubtitle(movieID)
   const preview = usePreviewSubtitle(movieID)
   const [previewing, setPreviewing] = useState<string | null>(null)
+  const [deleteTarget, setDeleteTarget] = useState<SubtitleTrack | null>(null)
 
   const togglePreview = (offer: SubtitleOffer) => {
     if (previewing === offer.url) {
@@ -136,7 +130,9 @@ function SubtitleManager({ movieID }: { movieID: number }) {
       <section className="space-y-2">
         <h3 className="font-medium">已有字幕</h3>
         {tracks.isPending ? (
-          <Spinner />
+          <p className="flex items-center gap-2 text-muted-foreground">
+            <Spinner /> 正在加载字幕…
+          </p>
         ) : tracks.isError ? (
           <InlineError onRetry={() => void tracks.refetch()} retrying={tracks.isFetching}>
             {describeApiError(tracks.error)}
@@ -150,7 +146,7 @@ function SubtitleManager({ movieID }: { movieID: number }) {
                 key={track.id}
                 track={track}
                 deleting={remove.isPending && remove.variables === track.id}
-                onDelete={() => remove.mutate(track.id)}
+                onDelete={() => setDeleteTarget(track)}
               />
             ))}
           </ul>
@@ -213,6 +209,22 @@ function SubtitleManager({ movieID }: { movieID: number }) {
           </ul>
         )}
       </section>
+
+      {deleteTarget ? (
+        <ConfirmDialog
+          open
+          onOpenChange={next => {
+            if (!next) setDeleteTarget(null)
+          }}
+          title="删除字幕？"
+          description={`将删除字幕「${deleteTarget.name}」，此操作不可撤销。`}
+          confirmLabel="删除"
+          pending={remove.isPending}
+          onConfirm={() =>
+            remove.mutate(deleteTarget.id, { onSuccess: () => setDeleteTarget(null) })
+          }
+        />
+      ) : null}
     </div>
   )
 }
@@ -247,8 +259,6 @@ function TrackRow({
 function PreviewPanel({ preview }: { preview: SubtitlePreview }) {
   // A subtitle ending well before the movie is usually partial or for another cut.
   const short = preview.runtime > 0 && preview.end < preview.runtime * 60 * 0.8
-  const linesRef = useRef<HTMLOListElement>(null)
-  useScrollFade(linesRef)
   return (
     <div className="space-y-2 rounded-md bg-muted/50 p-3">
       <p className="text-xs text-muted-foreground">
@@ -261,10 +271,7 @@ function PreviewPanel({ preview }: { preview: SubtitlePreview }) {
           字幕结束时间明显早于影片时长，可能不完整或不对应此版本。
         </p>
       ) : null}
-      <ol
-        ref={linesRef}
-        className="no-scrollbar max-h-48 space-y-1 overflow-y-auto overscroll-contain text-xs"
-      >
+      <ol className="scroll-fade-y no-scrollbar max-h-48 space-y-1 overflow-y-auto overscroll-contain text-xs">
         {preview.lines.map((line, index) => (
           <li key={index} className="flex gap-3">
             <span className="shrink-0 text-muted-foreground tabular-nums">

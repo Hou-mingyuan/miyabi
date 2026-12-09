@@ -20,6 +20,9 @@ func (File) Fields() []ent.Field {
 		field.String("file_id").
 			NotEmpty().
 			Unique(),
+		field.Bool("is_folder").
+			Default(false).
+			Comment("True for an unresolved movie folder placeholder."),
 		field.String("pick_code").
 			Default(""),
 		field.String("sha1").
@@ -41,6 +44,9 @@ func (File) Fields() []ent.Field {
 			Default(""),
 		field.String("scan_id").
 			Default(""),
+		field.String("sidecar_signature").
+			Default("").
+			Comment("Local import fingerprint of the NFO and artwork sidecars last applied; empty when unknown."),
 		field.Int("movie_id").
 			StorageKey("movie_files").
 			Optional().
@@ -61,5 +67,6 @@ func (File) Indexes() []ent.Index {
 	return []ent.Index{
 		index.Fields("account_id", "root_id", "scan_id"),
 		index.Fields("movie_id", "account_id", "root_id"),
+		index.Fields("account_id", "root_id", "parent_id", "is_folder"),
 	}
 }

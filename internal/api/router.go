@@ -33,6 +33,7 @@ type Dependencies struct {
 	Logs           LogReader
 	Network        NetworkManager
 	Emby           EmbyManager
+	JavDB          JavDBManager
 	Sources        SourceManager
 	Actors         ActorManager
 	Subtitles      SubtitleManager
@@ -43,11 +44,7 @@ type Dependencies struct {
 
 // NewRouter requires an Access gate, including when password protection is disabled.
 func NewRouter(deps Dependencies) *gin.Engine {
-	gin.SetMode(gin.ReleaseMode)
 	router := gin.New()
-	if deps.Logger == nil {
-		deps.Logger = slog.Default()
-	}
 
 	if err := router.SetTrustedProxies(deps.TrustedProxies); err != nil {
 		// Config validation should prevent this; fall back to trusting no proxy.
@@ -61,6 +58,7 @@ func NewRouter(deps Dependencies) *gin.Engine {
 		recoveryMiddleware(deps.Logger),
 		errorMiddleware(deps.Logger),
 		securityHeadersMiddleware(),
+		requestBodyLimitMiddleware(maxRequestBodySize),
 	)
 
 	loginLimiter := newLoginRateLimiter(5, 5*time.Minute, 24*time.Hour)
@@ -106,18 +104,19 @@ func NewRouter(deps Dependencies) *gin.Engine {
 	settingsAPI.PUT("/actor-sources", actorSourceUpdateHandler(deps.Actors))
 	settingsAPI.GET("/system", dataInfoHandler(deps.Maintenance))
 	settingsAPI.DELETE("/cache", dataClearCacheHandler(deps.Maintenance))
-	if deps.Logs != nil {
-		settingsAPI.GET("/logs", dataLogsHandler(deps.Logs))
-	}
+	settingsAPI.GET("/logs", dataLogsHandler(deps.Logs))
 	settingsAPI.GET("/network", networkHandler(deps.Network))
 	settingsAPI.PUT("/network", networkUpdateHandler(deps.Network))
 	settingsAPI.GET("/emby", embyConfigHandler(deps.Emby))
 	settingsAPI.PUT("/emby", embyUpdateHandler(deps.Emby))
 	settingsAPI.POST("/emby/test", embyTestHandler(deps.Emby))
+	settingsAPI.GET("/javdb", javdbConfigHandler(deps.JavDB))
+	settingsAPI.GET("/javdb/status", javdbStatusHandler(deps.JavDB))
+	settingsAPI.PUT("/javdb", javdbUpdateHandler(deps.JavDB))
 	settingsAPI.GET("/subscription", subscriptionSettingsGetHandler(deps.Monitor))
 	settingsAPI.PUT("/subscription", subscriptionSettingsUpdateHandler(deps.Monitor))
 	settingsAPI.GET("/sources", sourceListHandler(deps.Sources))
-	settingsAPI.PUT("/sources", sourceUpdateHandler(deps.Sources, deps.Library))
+	settingsAPI.PUT("/sources", sourceUpdateHandler(deps.Sources))
 
 	// MPV bridge installer scripts, downloaded from the Outputs settings page.
 	protected.GET("/mpv-bridge/install.ps1", noStore(), mpvBridgeScriptHandler(mpvBridgeInstall, "install-mpv-bridge.ps1"))
@@ -129,7 +128,7 @@ func NewRouter(deps Dependencies) *gin.Engine {
 	protected.GET("/library/top-rated", libraryTopRatedHandler(deps.Library))
 	protected.GET("/library/movies/:id", libraryMovieHandler(deps.Library, deps.Catalogue))
 	protected.POST("/library/movies/:id/scrape", libraryMovieScrapeHandler(deps.Library))
-	protected.GET("/library/movies/:id/previews/:index", libraryPreviewHandler(deps.Library, deps.Metadata))
+	protected.GET("/library/movies/:id/previews/:index", libraryPreviewHandler(deps.Library, deps.Metadata, deps.Images))
 	subtitlesAPI := protected.Group("/library/movies/:id/subtitles", noStore())
 	subtitlesAPI.GET("", subtitleListHandler(deps.Subtitles))
 	subtitlesAPI.GET("/search", subtitleSearchHandler(deps.Subtitles))
@@ -153,13 +152,13 @@ func NewRouter(deps Dependencies) *gin.Engine {
 		actorsAPI.GET("/:key/image/:index", actorImageHandler(deps.Actors))
 	}
 
-	playAPI := protected.Group("/play", noStore())
-	playAPI.GET("/start", playStartMovieHandler(deps.Play))
-	playAPI.GET("/qualities", playQualitiesHandler(deps.Play))
-	playAPI.DELETE("/:id", playReleaseHandler(deps.Play))
+	playAPI := protected.Group("/play")
+	playAPI.GET("/start", noStore(), playStartMovieHandler(deps.Play))
+	playAPI.GET("/qualities", noStore(), playQualitiesHandler(deps.Play))
+	playAPI.DELETE("/:id", noStore(), playReleaseHandler(deps.Play))
 	playAPI.GET("/:id/stream/:resource", playStreamHandler(deps.Play))
 	playAPI.HEAD("/:id/stream/:resource", playStreamHandler(deps.Play))
-	playAPI.POST("/progress", playProgressHandler(deps.Play))
+	playAPI.POST("/progress", noStore(), playProgressHandler(deps.Play))
 
 	// Builds the miyabi-mpv:// deep link used by the movie card context menu.
 	protected.GET("/mpv-link", noStore(), mpvLinkHandler(deps.Play, deps.STRM, deps.Subtitles, deps.STRMToken))
@@ -170,7 +169,7 @@ func NewRouter(deps Dependencies) *gin.Engine {
 	protected.GET("/tasks", noStore(), tasksHandler(deps.Tasks))
 	protected.POST("/tasks/:id/retry", taskRetryHandler(deps.Tasks))
 	protected.PUT("/tasks/library-control", taskLibraryControlHandler(deps.Tasks))
-	protected.GET("/tasks/events", taskEventsHandler(deps.Tasks))
+	protected.GET("/tasks/events", taskEventsHandler(deps.Tasks, deps.Monitor))
 	protected.GET("/offline/tasks", noStore(), offlineActivityHandler(deps.Offline))
 	protected.POST("/offline/tasks/:id/cancel", offlineControlHandler(deps.Offline, false))
 	protected.POST("/offline/tasks/:id/next", offlineControlHandler(deps.Offline, true))
@@ -185,11 +184,11 @@ func NewRouter(deps Dependencies) *gin.Engine {
 	subscriptionsAPI.GET("/actors/:id/feed", subscriptionActorFeedHandler(deps.Monitor))
 
 	protected.GET("/discover/movies", discoverBrowseHandler(deps.Catalogue))
+	protected.GET("/discover/tags", discoverTagsHandler(deps.Catalogue))
 	protected.POST("/discover/movie-states", noStore(), discoverMovieStatesHandler(deps.Catalogue))
 	protected.GET("/discover/viewed", noStore(), discoverViewedHandler(deps.Library))
 	protected.POST("/discover/viewed", discoverAddViewedHandler(deps.Library))
-	protected.GET("/discover/tags", discoverTagsHandler(deps.Catalogue))
-	protected.GET("/discover/movies/:id", discoverMovieHandler(deps.Catalogue, deps.Metadata))
+	protected.GET("/discover/movies/:id", discoverMovieHandler(deps.Catalogue))
 	protected.GET("/discover/movies/:id/magnets", discoverMagnetsHandler(deps.Catalogue))
 	protected.POST("/discover/movies/:id/offline", offlineAddHandler(deps.Offline))
 	protected.GET("/image", imageHandler(deps.Catalogue, deps.Images))
@@ -205,6 +204,8 @@ func NewRouter(deps Dependencies) *gin.Engine {
 	panAPI.GET("/login/:id", panLoginStatusHandler(deps.Drive))
 	panAPI.POST("/guangya/login", panBeginGuangyaLoginHandler(deps.Drive))
 	panAPI.GET("/guangya/login/:id", panGuangyaLoginStatusHandler(deps.Drive))
+	panAPI.POST("/pikpak/login", panBeginPikPakLoginHandler(deps.Drive))
+	panAPI.GET("/pikpak/login/:id", panPikPakLoginStatusHandler(deps.Drive))
 
 	if deps.Frontend != nil {
 		installFrontend(router, deps.Frontend)
@@ -265,6 +266,19 @@ func installFrontend(router *gin.Engine, frontend fs.FS) {
 
 		serveIndex(c)
 	})
+}
+
+// maxRequestBodySize bounds JSON request bodies. Media streams are GET/HEAD and
+// are unaffected; every other route binds small metadata payloads.
+const maxRequestBodySize = 1 << 20
+
+func requestBodyLimitMiddleware(max int64) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if c.Request.Body != nil {
+			c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, max)
+		}
+		c.Next()
+	}
 }
 
 func securityHeadersMiddleware() gin.HandlerFunc {

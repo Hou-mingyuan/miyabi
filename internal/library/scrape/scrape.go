@@ -21,6 +21,7 @@ import (
 	"github.com/ppxb/miyabi/internal/nfo"
 	"github.com/ppxb/miyabi/internal/pan"
 	"github.com/ppxb/miyabi/internal/tasks"
+	"golang.org/x/sync/errgroup"
 )
 
 // MetadataPayload describes the input for a movie scrape job.
@@ -72,6 +73,8 @@ const (
 	defaultDirCacheTTL = 45 * time.Second
 	maxDirCacheEntries = 128
 	maxDirCacheFiles   = 20_000
+	// directoryListWorkers bounds concurrent remote listings for one movie.
+	directoryListWorkers = 4
 )
 
 type dirCacheEntry struct {
@@ -321,6 +324,29 @@ func (service *Service) movieDirectories(ctx context.Context, sess drive.Session
 	if err != nil {
 		return nil, fmt.Errorf("load movie file directories: %w", err)
 	}
+	hasFolder := false
+	for _, entry := range files {
+		if entry.IsFolder {
+			hasFolder = true
+			break
+		}
+	}
+	if hasFolder {
+		for _, entry := range files {
+			if !entry.IsFolder {
+				continue
+			}
+			if _, err := drive.ResolveFolder(ctx, sess, input.Source, input.MovieID, entry.FileID, entry.Path); err != nil {
+				return nil, err
+			}
+		}
+		files, err = service.db.File.Query().
+			Where(database.LibraryFiles(input.Source), file.MovieIDEQ(input.MovieID), file.IsFolderEQ(false)).
+			Order(ent.Asc(file.FieldParentID), ent.Asc(file.FieldFileID)).All(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("reload resolved movie files: %w", err)
+		}
+	}
 	if len(files) == 0 {
 		return nil, domain.E(domain.KindNotFound, "影片已没有媒体文件，请重新扫描", nil)
 	}
@@ -335,22 +361,30 @@ func (service *Service) movieDirectories(ctx context.Context, sess drive.Session
 		}
 		result[index].VideoIDs[entry.FileID] = true
 	}
+	group, groupCtx := errgroup.WithContext(ctx)
+	group.SetLimit(directoryListWorkers)
 	for i := range result {
 		directory := &result[i]
-		files, cached, err := service.loadDirectoryEntries(ctx, sess, directory.ID, refresh)
-		if err != nil {
-			return nil, fmt.Errorf("read metadata directory: %w", err)
-		}
-		if cached && !allVideosPresent(files, directory.VideoIDs) {
-			files, _, err = service.loadDirectoryEntries(ctx, sess, directory.ID, true)
+		group.Go(func() error {
+			files, cached, err := service.loadDirectoryEntries(groupCtx, sess, directory.ID, refresh)
 			if err != nil {
-				return nil, fmt.Errorf("read metadata directory: %w", err)
+				return fmt.Errorf("read metadata directory: %w", err)
 			}
-		}
-		if !allVideosPresent(files, directory.VideoIDs) {
-			return nil, domain.E(domain.KindNotFound, "视频文件已删除或移动，请重新扫描", nil)
-		}
-		directory.Files = files
+			if cached && !allVideosPresent(files, directory.VideoIDs) {
+				files, _, err = service.loadDirectoryEntries(groupCtx, sess, directory.ID, true)
+				if err != nil {
+					return fmt.Errorf("read metadata directory: %w", err)
+				}
+			}
+			if !allVideosPresent(files, directory.VideoIDs) {
+				return domain.E(domain.KindNotFound, "视频文件已删除或移动，请重新扫描", nil)
+			}
+			directory.Files = files
+			return nil
+		})
+	}
+	if err := group.Wait(); err != nil {
+		return nil, err
 	}
 	return result, nil
 }

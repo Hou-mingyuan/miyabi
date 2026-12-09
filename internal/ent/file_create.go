@@ -57,6 +57,20 @@ func (_c *FileCreate) SetFileID(v string) *FileCreate {
 	return _c
 }
 
+// SetIsFolder sets the "is_folder" field.
+func (_c *FileCreate) SetIsFolder(v bool) *FileCreate {
+	_c.mutation.SetIsFolder(v)
+	return _c
+}
+
+// SetNillableIsFolder sets the "is_folder" field if the given value is not nil.
+func (_c *FileCreate) SetNillableIsFolder(v *bool) *FileCreate {
+	if v != nil {
+		_c.SetIsFolder(*v)
+	}
+	return _c
+}
+
 // SetPickCode sets the "pick_code" field.
 func (_c *FileCreate) SetPickCode(v string) *FileCreate {
 	_c.mutation.SetPickCode(v)
@@ -181,6 +195,20 @@ func (_c *FileCreate) SetNillableScanID(v *string) *FileCreate {
 	return _c
 }
 
+// SetSidecarSignature sets the "sidecar_signature" field.
+func (_c *FileCreate) SetSidecarSignature(v string) *FileCreate {
+	_c.mutation.SetSidecarSignature(v)
+	return _c
+}
+
+// SetNillableSidecarSignature sets the "sidecar_signature" field if the given value is not nil.
+func (_c *FileCreate) SetNillableSidecarSignature(v *string) *FileCreate {
+	if v != nil {
+		_c.SetSidecarSignature(*v)
+	}
+	return _c
+}
+
 // SetMovieID sets the "movie_id" field.
 func (_c *FileCreate) SetMovieID(v int) *FileCreate {
 	_c.mutation.SetMovieID(v)
@@ -243,6 +271,10 @@ func (_c *FileCreate) defaults() {
 		v := file.DefaultUpdatedAt()
 		_c.mutation.SetUpdatedAt(v)
 	}
+	if _, ok := _c.mutation.IsFolder(); !ok {
+		v := file.DefaultIsFolder
+		_c.mutation.SetIsFolder(v)
+	}
 	if _, ok := _c.mutation.PickCode(); !ok {
 		v := file.DefaultPickCode
 		_c.mutation.SetPickCode(v)
@@ -275,6 +307,10 @@ func (_c *FileCreate) defaults() {
 		v := file.DefaultScanID
 		_c.mutation.SetScanID(v)
 	}
+	if _, ok := _c.mutation.SidecarSignature(); !ok {
+		v := file.DefaultSidecarSignature
+		_c.mutation.SetSidecarSignature(v)
+	}
 }
 
 // check runs all checks and user-defined validators on the builder.
@@ -292,6 +328,9 @@ func (_c *FileCreate) check() error {
 		if err := file.FileIDValidator(v); err != nil {
 			return &ValidationError{Name: "file_id", err: fmt.Errorf(`ent: validator failed for field "File.file_id": %w`, err)}
 		}
+	}
+	if _, ok := _c.mutation.IsFolder(); !ok {
+		return &ValidationError{Name: "is_folder", err: errors.New(`ent: missing required field "File.is_folder"`)}
 	}
 	if _, ok := _c.mutation.PickCode(); !ok {
 		return &ValidationError{Name: "pick_code", err: errors.New(`ent: missing required field "File.pick_code"`)}
@@ -333,6 +372,9 @@ func (_c *FileCreate) check() error {
 	if _, ok := _c.mutation.ScanID(); !ok {
 		return &ValidationError{Name: "scan_id", err: errors.New(`ent: missing required field "File.scan_id"`)}
 	}
+	if _, ok := _c.mutation.SidecarSignature(); !ok {
+		return &ValidationError{Name: "sidecar_signature", err: errors.New(`ent: missing required field "File.sidecar_signature"`)}
+	}
 	return nil
 }
 
@@ -371,6 +413,10 @@ func (_c *FileCreate) createSpec() (*File, *sqlgraph.CreateSpec) {
 	if value, ok := _c.mutation.FileID(); ok {
 		_spec.SetField(file.FieldFileID, field.TypeString, value)
 		_node.FileID = value
+	}
+	if value, ok := _c.mutation.IsFolder(); ok {
+		_spec.SetField(file.FieldIsFolder, field.TypeBool, value)
+		_node.IsFolder = value
 	}
 	if value, ok := _c.mutation.PickCode(); ok {
 		_spec.SetField(file.FieldPickCode, field.TypeString, value)
@@ -411,6 +457,10 @@ func (_c *FileCreate) createSpec() (*File, *sqlgraph.CreateSpec) {
 	if value, ok := _c.mutation.ScanID(); ok {
 		_spec.SetField(file.FieldScanID, field.TypeString, value)
 		_node.ScanID = value
+	}
+	if value, ok := _c.mutation.SidecarSignature(); ok {
+		_spec.SetField(file.FieldSidecarSignature, field.TypeString, value)
+		_node.SidecarSignature = value
 	}
 	if nodes := _c.mutation.MovieIDs(); len(nodes) > 0 {
 		edge := &sqlgraph.EdgeSpec{
@@ -502,6 +552,18 @@ func (u *FileUpsert) SetFileID(v string) *FileUpsert {
 // UpdateFileID sets the "file_id" field to the value that was provided on create.
 func (u *FileUpsert) UpdateFileID() *FileUpsert {
 	u.SetExcluded(file.FieldFileID)
+	return u
+}
+
+// SetIsFolder sets the "is_folder" field.
+func (u *FileUpsert) SetIsFolder(v bool) *FileUpsert {
+	u.Set(file.FieldIsFolder, v)
+	return u
+}
+
+// UpdateIsFolder sets the "is_folder" field to the value that was provided on create.
+func (u *FileUpsert) UpdateIsFolder() *FileUpsert {
+	u.SetExcluded(file.FieldIsFolder)
 	return u
 }
 
@@ -637,6 +699,18 @@ func (u *FileUpsert) UpdateScanID() *FileUpsert {
 	return u
 }
 
+// SetSidecarSignature sets the "sidecar_signature" field.
+func (u *FileUpsert) SetSidecarSignature(v string) *FileUpsert {
+	u.Set(file.FieldSidecarSignature, v)
+	return u
+}
+
+// UpdateSidecarSignature sets the "sidecar_signature" field to the value that was provided on create.
+func (u *FileUpsert) UpdateSidecarSignature() *FileUpsert {
+	u.SetExcluded(file.FieldSidecarSignature)
+	return u
+}
+
 // SetMovieID sets the "movie_id" field.
 func (u *FileUpsert) SetMovieID(v int) *FileUpsert {
 	u.Set(file.FieldMovieID, v)
@@ -725,6 +799,20 @@ func (u *FileUpsertOne) SetFileID(v string) *FileUpsertOne {
 func (u *FileUpsertOne) UpdateFileID() *FileUpsertOne {
 	return u.Update(func(s *FileUpsert) {
 		s.UpdateFileID()
+	})
+}
+
+// SetIsFolder sets the "is_folder" field.
+func (u *FileUpsertOne) SetIsFolder(v bool) *FileUpsertOne {
+	return u.Update(func(s *FileUpsert) {
+		s.SetIsFolder(v)
+	})
+}
+
+// UpdateIsFolder sets the "is_folder" field to the value that was provided on create.
+func (u *FileUpsertOne) UpdateIsFolder() *FileUpsertOne {
+	return u.Update(func(s *FileUpsert) {
+		s.UpdateIsFolder()
 	})
 }
 
@@ -879,6 +967,20 @@ func (u *FileUpsertOne) SetScanID(v string) *FileUpsertOne {
 func (u *FileUpsertOne) UpdateScanID() *FileUpsertOne {
 	return u.Update(func(s *FileUpsert) {
 		s.UpdateScanID()
+	})
+}
+
+// SetSidecarSignature sets the "sidecar_signature" field.
+func (u *FileUpsertOne) SetSidecarSignature(v string) *FileUpsertOne {
+	return u.Update(func(s *FileUpsert) {
+		s.SetSidecarSignature(v)
+	})
+}
+
+// UpdateSidecarSignature sets the "sidecar_signature" field to the value that was provided on create.
+func (u *FileUpsertOne) UpdateSidecarSignature() *FileUpsertOne {
+	return u.Update(func(s *FileUpsert) {
+		s.UpdateSidecarSignature()
 	})
 }
 
@@ -1142,6 +1244,20 @@ func (u *FileUpsertBulk) UpdateFileID() *FileUpsertBulk {
 	})
 }
 
+// SetIsFolder sets the "is_folder" field.
+func (u *FileUpsertBulk) SetIsFolder(v bool) *FileUpsertBulk {
+	return u.Update(func(s *FileUpsert) {
+		s.SetIsFolder(v)
+	})
+}
+
+// UpdateIsFolder sets the "is_folder" field to the value that was provided on create.
+func (u *FileUpsertBulk) UpdateIsFolder() *FileUpsertBulk {
+	return u.Update(func(s *FileUpsert) {
+		s.UpdateIsFolder()
+	})
+}
+
 // SetPickCode sets the "pick_code" field.
 func (u *FileUpsertBulk) SetPickCode(v string) *FileUpsertBulk {
 	return u.Update(func(s *FileUpsert) {
@@ -1293,6 +1409,20 @@ func (u *FileUpsertBulk) SetScanID(v string) *FileUpsertBulk {
 func (u *FileUpsertBulk) UpdateScanID() *FileUpsertBulk {
 	return u.Update(func(s *FileUpsert) {
 		s.UpdateScanID()
+	})
+}
+
+// SetSidecarSignature sets the "sidecar_signature" field.
+func (u *FileUpsertBulk) SetSidecarSignature(v string) *FileUpsertBulk {
+	return u.Update(func(s *FileUpsert) {
+		s.SetSidecarSignature(v)
+	})
+}
+
+// UpdateSidecarSignature sets the "sidecar_signature" field to the value that was provided on create.
+func (u *FileUpsertBulk) UpdateSidecarSignature() *FileUpsertBulk {
+	return u.Update(func(s *FileUpsert) {
+		s.UpdateSidecarSignature()
 	})
 }
 

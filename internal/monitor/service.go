@@ -62,6 +62,14 @@ func (c Config) validate() error {
 	return c.Preferences.Validate()
 }
 
+// ItemPage is one page of subscription items plus the total over the same filter.
+type ItemPage struct {
+	Items []Item `json:"items"`
+	Total int    `json:"total"`
+	Page  int    `json:"page"`
+	Limit int    `json:"limit"`
+}
+
 // Item is the API projection of one subscription.
 type Item struct {
 	ID            int                 `json:"id"`
@@ -202,6 +210,12 @@ func (service *Service) List(ctx context.Context, kind string, page, limit int) 
 
 // ActorFeed lists the movie subscriptions spawned by one actor subscription (or all actors if actorSubscriptionID <= 0).
 func (service *Service) ActorFeed(ctx context.Context, actorSubscriptionID, page, limit int) ([]Item, error) {
+	result, err := service.ActorFeedPage(ctx, actorSubscriptionID, page, limit)
+	return result.Items, err
+}
+
+// ActorFeedPage lists one actor feed page with a total over the same filter.
+func (service *Service) ActorFeedPage(ctx context.Context, actorSubscriptionID, page, limit int) (ItemPage, error) {
 	query := service.database.Subscription.Query().
 		Where(subscription.KindEQ(subscription.KindMovie)).
 		Order(ent.Desc(subscription.FieldReleaseDate), ent.Desc(subscription.FieldID))
@@ -210,11 +224,15 @@ func (service *Service) ActorFeed(ctx context.Context, actorSubscriptionID, page
 	} else {
 		query = query.Where(subscription.OriginIDNotNil())
 	}
+	total, err := query.Clone().Count(ctx)
+	if err != nil {
+		return ItemPage{}, fmt.Errorf("count actor feed: %w", err)
+	}
 	records, err := query.Offset((page - 1) * limit).Limit(limit).All(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("list actor feed: %w", err)
+		return ItemPage{}, fmt.Errorf("list actor feed: %w", err)
 	}
-	return items(records), nil
+	return ItemPage{Items: items(records), Total: total, Page: page, Limit: limit}, nil
 }
 
 func items(records []*ent.Subscription) []Item {

@@ -6,7 +6,9 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 
 	"entgo.io/ent/dialect/sql"
 	"github.com/ppxb/miyabi/internal/codeid"
@@ -29,15 +31,14 @@ type LocalScanResult struct {
 	RemovedFiles    int   `json:"removed_files"`
 	RemovedMovies   int   `json:"removed_movies"`
 	PendingMovieIDs []int `json:"-"`
+	pending         map[int]struct{}
 }
 
 func (r *LocalScanResult) addPending(movieID int) {
-	for _, existing := range r.PendingMovieIDs {
-		if existing == movieID {
-			return
-		}
+	if r.pending == nil {
+		r.pending = make(map[int]struct{})
 	}
-	r.PendingMovieIDs = append(r.PendingMovieIDs, movieID)
+	r.pending[movieID] = struct{}{}
 }
 
 // LocalScanner scans a local directory structure containing .strm and video files.
@@ -182,8 +183,22 @@ func (s *LocalScanner) Scan(ctx context.Context, rootDir string) (*LocalScanResu
 		return nil, err
 	}
 	result.RemovedFiles, result.RemovedMovies = removedFiles, removedMovies
+	// Publish the deduplicated IDs in a stable order: directories are visited
+	// through a map, so the insertion order is not deterministic.
+	result.PendingMovieIDs = make([]int, 0, len(result.pending))
+	for movieID := range result.pending {
+		result.PendingMovieIDs = append(result.PendingMovieIDs, movieID)
+	}
+	slices.Sort(result.PendingMovieIDs)
 	return result, nil
 }
+
+// staleFileBatchSize bounds how many indexed paths are loaded per query, and
+// staleStatWorkers bounds how many of them are checked on disk at once.
+const (
+	staleFileBatchSize = 256
+	staleStatWorkers   = 8
+)
 
 // removeStaleLocalFiles deletes local file rows under rootDir whose path no
 // longer exists, then removes movies left without any files. Local sources
@@ -199,17 +214,50 @@ func (s *LocalScanner) removeStaleLocalFiles(ctx context.Context, rootDir string
 	)
 	// Inspect the disk outside the write transaction: SQLite's writer lock is
 	// taken up front, and slow volumes must not hold it while paths are checked.
-	records, err := s.db.File.Query().Where(indexed).Select(file.FieldID, file.FieldPath).All(ctx)
-	if err != nil {
-		return 0, 0, fmt.Errorf("find local files under %s: %w", rootDir, err)
-	}
+	// Batches keep a large library from sitting in memory at once, and bounded
+	// concurrency overlaps stat latency on slow or network volumes.
 	var missing []int
-	for _, record := range records {
-		// A file that still exists is kept even when this walk could not
-		// identify it, so a temporary NFO or stat failure cannot drop it.
-		info, statErr := os.Stat(record.Path)
-		if os.IsNotExist(statErr) || statErr == nil && info.IsDir() {
-			missing = append(missing, record.ID)
+	afterID := 0
+	sem := make(chan struct{}, staleStatWorkers)
+	for {
+		records, err := s.db.File.Query().
+			Where(indexed, file.IDGT(afterID)).
+			Order(ent.Asc(file.FieldID)).
+			Limit(staleFileBatchSize).
+			Select(file.FieldID, file.FieldPath).
+			All(ctx)
+		if err != nil {
+			return 0, 0, fmt.Errorf("find local files under %s: %w", rootDir, err)
+		}
+		if len(records) == 0 {
+			break
+		}
+		afterID = records[len(records)-1].ID
+		fullBatch := len(records) == staleFileBatchSize
+
+		absent := make([]bool, len(records))
+		var group sync.WaitGroup
+		for i, record := range records {
+			group.Go(func() {
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				// A file that still exists is kept even when this walk could not
+				// identify it, so a temporary NFO or stat failure cannot drop it.
+				info, statErr := os.Stat(record.Path)
+				absent[i] = os.IsNotExist(statErr) || statErr == nil && info.IsDir()
+			})
+		}
+		group.Wait()
+		for i, gone := range absent {
+			if gone {
+				missing = append(missing, records[i].ID)
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return 0, 0, err
+		}
+		if !fullBatch {
+			break
 		}
 	}
 	if len(missing) == 0 {
@@ -332,9 +380,50 @@ func findMatchingSubtitles(stem string, subFiles []string) []string {
 	return matches
 }
 
+// localSubtitleIndex answers indexLocalSubtitle's duplicate checks from one
+// query per batch. Rows created by the same transaction are added as they
+// appear, so later files in the batch still see them.
+type localSubtitleIndex struct {
+	paths  map[localSubtitlePath]bool
+	tracks map[localSubtitleTrack]bool
+}
+
+type localSubtitlePath struct {
+	movieID int
+	path    string
+}
+
+type localSubtitleTrack struct {
+	movieID  int
+	language string
+	version  string
+	format   string
+}
+
+func loadLocalSubtitleIndex(ctx context.Context, tx *ent.Tx, movieIDs []int) (*localSubtitleIndex, error) {
+	index := &localSubtitleIndex{
+		paths:  make(map[localSubtitlePath]bool),
+		tracks: make(map[localSubtitleTrack]bool),
+	}
+	if len(movieIDs) == 0 {
+		return index, nil
+	}
+	records, err := tx.Subtitle.Query().Where(subtitle.MovieIDIn(movieIDs...)).All(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("load local subtitles: %w", err)
+	}
+	for _, record := range records {
+		index.paths[localSubtitlePath{record.MovieID, record.StoragePath}] = true
+		if record.SourceURL != "" {
+			index.tracks[localSubtitleTrack{record.MovieID, record.Language, record.VersionTag, record.Format}] = true
+		}
+	}
+	return index, nil
+}
+
 // indexLocalSubtitle records a subtitle already beside a local .strm. A copy
 // exported for a downloaded track of the same kind is not a second track.
-func indexLocalSubtitle(ctx context.Context, tx *ent.Tx, movieID int, subPath string) error {
+func indexLocalSubtitle(ctx context.Context, tx *ent.Tx, index *localSubtitleIndex, movieID int, subPath string) error {
 	name := filepath.Base(subPath)
 	format := subtitlemeta.Format(filepath.Ext(name))
 	if format == "" {
@@ -342,14 +431,16 @@ func indexLocalSubtitle(ctx context.Context, tx *ent.Tx, movieID int, subPath st
 	}
 	language := string(subtitlemeta.DetectLanguage(name, ""))
 	version := string(subtitlemeta.DetectVersion(name))
-	exists, err := tx.Subtitle.Query().Where(subtitle.MovieIDEQ(movieID), subtitle.Or(
-		subtitle.StoragePathEQ(subPath),
-		subtitle.And(subtitle.SourceURLNEQ(""), subtitle.LanguageEQ(language), subtitle.VersionTagEQ(version), subtitle.FormatEQ(format)),
-	)).Exist(ctx)
-	if err != nil || exists {
+	pathKey := localSubtitlePath{movieID, subPath}
+	trackKey := localSubtitleTrack{movieID, language, version, format}
+	if index.paths[pathKey] || index.tracks[trackKey] {
+		return nil
+	}
+	if err := tx.Subtitle.Create().SetMovieID(movieID).SetName(name).SetFormat(format).
+		SetLanguage(language).SetVersionTag(version).
+		SetSource("local").SetStoragePath(subPath).Exec(ctx); err != nil {
 		return err
 	}
-	return tx.Subtitle.Create().SetMovieID(movieID).SetName(name).SetFormat(format).
-		SetLanguage(language).SetVersionTag(version).
-		SetSource("local").SetStoragePath(subPath).Exec(ctx)
+	index.paths[pathKey] = true
+	return nil
 }

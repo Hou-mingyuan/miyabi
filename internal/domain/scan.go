@@ -14,11 +14,14 @@ type ScanPayload struct {
 	Code          string        `json:"code,omitempty"`
 	// MetadataOnly keeps local scans from auto-completing metadata from sources.
 	MetadataOnly bool `json:"metadata_only,omitempty"`
-	// Incremental limits metadata work to still-pending movies.
+	// FolderCatalog discovers movie folders from the root listing and defers
+	// their file contents until playback, export, or a targeted scan.
+	FolderCatalog bool `json:"folder_catalog,omitempty"`
+	// Incremental skips directories that already have indexed files and limits
+	// metadata work to still-pending movies.
 	Incremental bool `json:"incremental,omitempty"`
 	// BulkRescrape marks the parent workflow created by the bulk failed-movie retry.
-	BulkRescrape bool   `json:"bulk_rescrape,omitempty"`
-	Checkpoint   string `json:"checkpoint,omitempty"`
+	BulkRescrape bool `json:"bulk_rescrape,omitempty"`
 	// ReusedTasks links this scan to work already owned by another scan.
 	ReusedTasks []int `json:"reused_tasks,omitempty"`
 	// ObsoleteCodes survives chunk commits until reassigned exports are cleaned.

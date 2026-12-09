@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -47,29 +46,48 @@ func (r *scanRun) staleFiles() predicate.File {
 	return stale
 }
 
+// recreatedMovieCodes answers the "was this movie recreated?" check for a
+// whole cleanup batch. Codes are queried in chunks to stay under SQLite's
+// bound parameter limit when a large removal list accumulates.
+func (r *scanRun) recreatedMovieCodes(ctx context.Context, codes []string) (map[string]bool, error) {
+	recreated := make(map[string]bool, len(codes))
+	for start := 0; start < len(codes); start += 500 {
+		end := min(start+500, len(codes))
+		var found []string
+		if err := r.scanner.db.Movie.Query().Where(movie.CodeIn(codes[start:end]...)).
+			Select(movie.FieldCode).Scan(ctx, &found); err != nil {
+			return nil, err
+		}
+		for _, code := range found {
+			recreated[code] = true
+		}
+	}
+	return recreated, nil
+}
+
 // Reassociation deletes old records during indexing. Keep their export cleanup
 // in the scan checkpoint so a failed removal or notification can be retried.
 // The caller holds the export configuration lock.
 func (r *scanRun) cleanupReassignedExports(ctx context.Context, cfg export.Config) error {
+	var recreated map[string]bool
+	if cfg.EmbyDir != "" {
+		var err error
+		recreated, err = r.recreatedMovieCodes(ctx, r.payload.ObsoleteCodes)
+		if err != nil {
+			return err
+		}
+	}
 	for _, code := range r.payload.ObsoleteCodes {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if cfg.EmbyDir == "" {
-			continue
-		}
-		exists, err := r.scanner.db.Movie.Query().Where(movie.CodeEQ(code)).Exist(ctx)
-		if err != nil {
-			return err
-		}
-		if exists {
+		if cfg.EmbyDir == "" || recreated[code] {
 			continue
 		}
 		dir := export.EmbyMovieDir(cfg.EmbyDir, code)
-		if err := os.RemoveAll(dir); err != nil {
+		if _, err := export.RemoveMovieExport(cfg.EmbyDir, code); err != nil {
 			return fmt.Errorf("remove reassigned movie export %s: %w", code, err)
 		}
-		_ = os.Remove(filepath.Dir(dir))
 		if r.scanner.notifier != nil {
 			if err := r.scanner.notifier.NotifyUpdated(ctx, dir); err != nil {
 				return err
@@ -98,7 +116,7 @@ func (r *scanRun) prepareReconcile(ctx context.Context, cfg export.Config) (_ ma
 	retained := file.And(database.LibraryFiles(r.payload.Source), file.Not(r.staleFiles()))
 	reusable := make(map[int]time.Time)
 	for after := 0; ; {
-		if err := tasks.Checkpoint(ctx, r.scanner.db); err != nil {
+		if err := r.checkpoint(ctx); err != nil {
 			return nil, err
 		}
 		query := r.scanner.db.Movie.Query().Where(movie.IDGT(after), movie.ScrapeStatusEQ(movie.ScrapeStatusDone), movie.HasFilesWith(indexed)).
@@ -284,26 +302,24 @@ func (r *scanRun) reconcileFinishTx(ctx context.Context, tx *ent.Tx, cfg export.
 // cleanupRemovedExports deletes Emby directories of movies removed by the
 // reconciliation. It runs after the commit and outside the commit lock.
 func (r *scanRun) cleanupRemovedExports(ctx context.Context, cfg export.Config, codes []string) error {
-	if cfg.EmbyDir == "" {
+	if cfg.EmbyDir == "" || len(codes) == 0 {
 		return nil
+	}
+	recreated, err := r.recreatedMovieCodes(ctx, codes)
+	if err != nil {
+		return fmt.Errorf("check recreated movies: %w", err)
 	}
 	var cleanupErrors []error
 	for _, code := range codes {
-		exists, err := r.scanner.db.Movie.Query().Where(movie.CodeEQ(code)).Exist(ctx)
-		if err != nil {
-			cleanupErrors = append(cleanupErrors, fmt.Errorf("check recreated movie %s: %w", code, err))
-			continue
-		}
-		if exists {
+		if recreated[code] {
 			// A later scan recreated the movie; keep its fresh export.
 			continue
 		}
 		movieDir := export.EmbyMovieDir(cfg.EmbyDir, code)
-		if err := os.RemoveAll(movieDir); err != nil {
+		if _, err := export.RemoveMovieExport(cfg.EmbyDir, code); err != nil {
 			cleanupErrors = append(cleanupErrors, fmt.Errorf("remove exported movie %s after commit: %w", code, err))
 			continue
 		}
-		_ = os.Remove(filepath.Dir(movieDir)) // Keep non-empty prefix directories.
 		if r.scanner.notifier != nil {
 			cleanupErrors = append(cleanupErrors, r.scanner.notifier.NotifyUpdated(ctx, movieDir))
 		}

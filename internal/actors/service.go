@@ -5,7 +5,6 @@ package actors
 
 import (
 	"context"
-	"errors"
 	"net/http"
 	"slices"
 	"sync"
@@ -17,7 +16,7 @@ import (
 )
 
 // ErrNotFound is returned when no actor matches the requested key.
-var ErrNotFound = errors.New("actor not found")
+var ErrNotFound = domain.E(domain.KindNotFound, "演员不存在", nil)
 
 // Source is one provider-scoped reference to the canonical actor.
 type Source struct {
@@ -68,10 +67,10 @@ type SourceLink struct {
 
 // Page is one page of the actor catalog.
 type Page struct {
-	Actors  []Summary `json:"actors"`
-	Total   int       `json:"total"`
-	Page    int       `json:"page"`
-	HasMore bool      `json:"has_more"`
+	Actors []Summary `json:"actors"`
+	Total  int       `json:"total"`
+	Page   int       `json:"page"`
+	Limit  int       `json:"limit"`
 }
 
 // Service builds canonical actor views from the ent actor rows and gfriends.
@@ -87,10 +86,12 @@ type Service struct {
 	// snapshot cannot be merged away mid-flight; mergeProfiles itself only
 	// serializes one tx.
 	reconcileMu sync.Mutex
-	// enrichMu guards enrichCursor, which rotates the enrichment queue so a
+	// enrichMu guards the enrichment queue position: enrichCursor and
+	// enrichRest. The queue cycles followed profiles first, then the rest, so a
 	// permanently failing profile cannot block every other profile.
 	enrichMu     sync.Mutex
 	enrichCursor int
+	enrichRest   bool
 	// enrichLocks serialize the quick round and the paced provider queue on one
 	// profile shard, so neither overwrites the other's per-provider progress. A
 	// worker that finds the shard busy leaves the profile to the other worker.

@@ -9,6 +9,7 @@ import (
 
 	"github.com/ppxb/miyabi/internal/codeid"
 	"github.com/ppxb/miyabi/internal/domain"
+	"github.com/ppxb/miyabi/internal/htmlx"
 	"github.com/ppxb/miyabi/internal/metadata"
 	"github.com/ppxb/miyabi/internal/netx"
 )
@@ -31,6 +32,10 @@ func (*R18) Supports(code string) bool {
 
 func (s *R18) Media(ctx context.Context, target string) (domain.Media, error) {
 	return s.client.Media(ctx, target)
+}
+
+func (s *R18) MediaHeader(ctx context.Context, target string) (domain.Media, bool, error) {
+	return s.client.MediaHeader(ctx, target)
 }
 
 type r18Named struct {
@@ -107,7 +112,7 @@ func parseR18JSON(body []byte, code, contentID string) (domain.MovieMetadata, er
 		Code:        code,
 		Title:       doc.Title,
 		ReleaseDate: releaseDate(doc.ReleaseDate),
-		Duration:    integer(doc.RuntimeMinutes),
+		Duration:    htmlx.IntegerPrefix(doc.RuntimeMinutes),
 		Cover:       doc.Images.CoverImage.Large,
 		Sources:     []domain.SourceID{{Provider: "r18dev", ID: contentID}},
 	}

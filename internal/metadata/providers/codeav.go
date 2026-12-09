@@ -10,6 +10,7 @@ import (
 
 	"github.com/ppxb/miyabi/internal/codeid"
 	"github.com/ppxb/miyabi/internal/domain"
+	"github.com/ppxb/miyabi/internal/htmlx"
 	"github.com/ppxb/miyabi/internal/metadata"
 	"github.com/ppxb/miyabi/internal/netx"
 	"golang.org/x/net/html"
@@ -32,6 +33,10 @@ func (*CodeAV) Supports(code string) bool { return strings.TrimSpace(code) != ""
 
 func (s *CodeAV) Media(ctx context.Context, target string) (domain.Media, error) {
 	return s.client.Media(ctx, target)
+}
+
+func (s *CodeAV) MediaHeader(ctx context.Context, target string) (domain.Media, bool, error) {
+	return s.client.MediaHeader(ctx, target)
 }
 
 func (s *CodeAV) Fetch(ctx context.Context, ref domain.MovieRef) (domain.MovieMetadata, error) {
@@ -93,8 +98,8 @@ func parseCodeAVHTML(body []byte, code string) (domain.MovieMetadata, error) {
 	if err != nil {
 		return domain.MovieMetadata{}, metadata.ErrNotFound
 	}
-	for _, script := range nodes(root, func(n *html.Node) bool {
-		return n.Data == "script" && attr(n, "type") == "application/ld+json"
+	for _, script := range htmlx.Nodes(root, func(n *html.Node) bool {
+		return n.Data == "script" && htmlx.Attr(n, "type") == "application/ld+json"
 	}) {
 		var doc codeAVMovie
 		if err := json.Unmarshal([]byte(codeAVScriptText(script)), &doc); err != nil || doc.Type != "Movie" {
@@ -275,7 +280,7 @@ func codeAVDurationMinutes(value string) int {
 	if match == nil {
 		return 0
 	}
-	hours := integer(match[1])
-	minutes := integer(match[2])
+	hours := htmlx.IntegerPrefix(match[1])
+	minutes := htmlx.IntegerPrefix(match[2])
 	return hours*60 + minutes
 }

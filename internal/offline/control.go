@@ -53,6 +53,11 @@ func (s *Service) advance(ctx context.Context, id int, requested string, cache *
 		return domain.OfflineSubmission{}, err
 	}
 	state := recovery(record, prefs)
+	if state.Action == actionCancel && state.CancellingAt.IsZero() {
+		// Legacy checkpoints predate CancellingAt. Start the grace clock at the
+		// first observation so an explicit cancel can eventually force it.
+		state.CancellingAt = s.now()
+	}
 	if requested == actionSwitch && !cfg.AutoSwitch {
 		return s.submission(ctx, record, source)
 	}
@@ -104,6 +109,9 @@ func (s *Service) advance(ctx context.Context, id int, requested string, cache *
 	}
 	if requested == actionCancel {
 		state = recovery(current, prefs)
+		if state.Action != actionCancel || state.CancellingAt.IsZero() {
+			state.CancellingAt = s.now()
+		}
 		state.Action, state.NextHash = actionCancel, ""
 	} else if record.Recovery != nil && record.Recovery.Action == actionSubmit && current.Recovery != nil && current.Recovery.Action == "" {
 		return s.submission(ctx, current, source)
@@ -128,7 +136,7 @@ func (s *Service) advance(ctx context.Context, id int, requested string, cache *
 	if state.Action == actionSubmit {
 		err = s.resumeSubmission(ctx, sess, record, state, cache)
 	} else {
-		err = s.removeCurrent(ctx, sess, record, state, cache)
+		err = s.removeCurrent(ctx, sess, record, state, cache, requested == actionCancel)
 		if err == nil && state.Action == actionSubmit {
 			if updated, getErr := s.database.OfflineDownload.Get(ctx, id); getErr != nil {
 				err = getErr
@@ -153,7 +161,7 @@ func (s *Service) advance(ctx context.Context, id int, requested string, cache *
 	return s.submission(ctx, record, source)
 }
 
-func (s *Service) removeCurrent(ctx context.Context, sess drive.Session, record *ent.OfflineDownload, state *download.Recovery, cache *remoteTaskCache) error {
+func (s *Service) removeCurrent(ctx context.Context, sess drive.Session, record *ent.OfflineDownload, state *download.Recovery, cache *remoteTaskCache, userCancel bool) error {
 	hash := record.InfoHash
 	if hash == "" {
 		hash = currentHash(record)
@@ -162,7 +170,7 @@ func (s *Service) removeCurrent(ctx context.Context, sess drive.Session, record 
 	if err != nil {
 		return err
 	}
-	if found && remote.Status == pan.OfflineStatusDone {
+	completeRemote := func() error {
 		mount, err := s.currentMountFor(ctx, record)
 		if err != nil {
 			return err
@@ -171,8 +179,11 @@ func (s *Service) removeCurrent(ctx context.Context, sess drive.Session, record 
 			return s.completeTask(ctx, tx, record, remote.FileID, mount)
 		})
 	}
+	if found && remote.Status == pan.OfflineStatusDone {
+		return completeRemote()
+	}
 	if found && remote.Status != pan.OfflineStatusWaiting && remote.Status != pan.OfflineStatusRunning && remote.Status != pan.OfflineStatusFailed {
-		return fmt.Errorf("115 returned unknown offline status %d", remote.Status)
+		return fmt.Errorf("provider returned unknown offline status %d", remote.Status)
 	}
 	if state.Action == actionSwitch && !state.RemovalStarted {
 		if !found {
@@ -205,6 +216,33 @@ func (s *Service) removeCurrent(ctx context.Context, sess drive.Session, record 
 			return domain.E(domain.KindConflict, "候选磁力已有下载任务，稍后重试", nil)
 		}
 	}
+	// A provider may report a stale failed/running status after the video has
+	// already landed. Do not remove the task or switch candidates until the
+	// output is confirmed absent; a present video completes the download.
+	// Removal retries re-check too, since the output may have landed after a
+	// failed RemoveOffline.
+	if state.Action == actionSwitch && found {
+		if remote.FileID == "" {
+			return domain.E(domain.KindConflict, "网盘任务未提供资源位置，请先在网盘客户端确认下载结果", nil)
+		}
+		videoPresent, err := s.remoteHasVideo(ctx, sess, remote.FileID)
+		if err != nil {
+			return err
+		}
+		if videoPresent {
+			return completeRemote()
+		}
+	}
+	// A missing task list entry does not prove the submission never reached the
+	// provider: lists can lag or truncate pages. Keep the cancellation pending
+	// until removal succeeds, no submission was ever started, or the user
+	// explicitly forces it after the grace period.
+	if state.Action == actionCancel && !found && state.SubmissionStarted && !state.RemovalStarted {
+		forced := userCancel && !state.CancellingAt.IsZero() && s.now().Sub(state.CancellingAt) >= cancelForceAfter
+		if !forced {
+			return domain.E(domain.KindConflict, "网盘中暂未找到该下载任务，取消操作将继续重试；如确认任务不存在，可稍后再次取消以强制结束", nil)
+		}
+	}
 	if found {
 		state.RemovalStarted = true
 		if err := sess.Commit(ctx, func(tx *ent.Tx) error { return tx.OfflineDownload.UpdateOneID(record.ID).SetRecovery(state).Exec(ctx) }); err != nil {
@@ -219,7 +257,7 @@ func (s *Service) removeCurrent(ctx context.Context, sess drive.Session, record 
 		update := tx.OfflineDownload.UpdateOneID(record.ID).ClearError()
 		if state.Action == actionCancel {
 			state.Action, state.NextHash, state.Reason = "", "", "已取消下载"
-			state.RetryAt = time.Time{}
+			state.RetryAt, state.CancellingAt = time.Time{}, time.Time{}
 			return update.SetStatus(offlinedownload.StatusCancelled).SetRecovery(state).Exec(ctx)
 		}
 		next := state.NextHash

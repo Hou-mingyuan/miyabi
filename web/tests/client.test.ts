@@ -23,6 +23,14 @@ test('requests use cookies without reading or sending a stored JWT', async () =>
   await apiPost('/api/test', { value: 1 })
 })
 
+test('apiPost can keep a final request alive across page unload', async () => {
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (_path, init) => {
+    assert.equal(init?.keepalive, true)
+    return new Response('{}')
+  })
+  await apiPost('/api/test', { value: 1 }, { keepalive: true })
+})
+
 for (const scenario of [
   {
     name: 'JSON errors retain the server message and HTTP status',
@@ -158,6 +166,15 @@ test('401 without code UNAUTHORIZED does not dispatch miyabi:unauthorized', asyn
     return true
   })
   assert.deepEqual(events, [])
+})
+
+test('204 responses resolve without parsing a body', async () => {
+  vi.spyOn(globalThis, 'fetch').mockImplementation(
+    async () => new Response(null, { status: 204 })
+  )
+
+  const value = await apiPost('/api/test')
+  assert.equal(value, undefined)
 })
 
 test('notifyUnauthorized dispatches miyabi:unauthorized', () => {

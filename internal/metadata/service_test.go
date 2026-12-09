@@ -130,9 +130,11 @@ func TestSourceFailuresExposeOnlySourceNamesAndKeepDiagnosticCauses(t *testing.T
 func completeFixture(provider, code string) domain.MovieMetadata {
 	m := fixture(provider, code, provider+" title")
 	m.Detail.ReleaseDate, m.Detail.Duration = "2026-01-01", 120
+	m.Detail.Cover = provider + " cover"
 	m.Detail.Actors = []domain.Actor{{Provider: provider, ID: "actor", Name: "Actor"}}
 	m.Detail.Maker = &domain.Maker{Provider: provider, ID: "maker", Name: "Studio"}
 	m.Detail.Tags = []domain.Tag{{Provider: provider, ID: "tag", Name: "Genre"}}
+	m.Detail.Magnets = []domain.Magnet{{Hash: "1111111111111111111111111111111111111111", Sources: []string{domain.MagnetSourceJavDB}}}
 	m.Images = []domain.ImageCandidate{{Provider: provider, URL: "cover", Role: "cover"}, {Provider: provider, URL: "preview", Role: "preview"}}
 	return m
 }
@@ -167,6 +169,35 @@ func TestCompleteOfficialMetadataStillQueriesJavDBAndReusesCache(t *testing.T) {
 	}
 	if _, err := s.Fallback(t.Context(), domain.MovieRef{Code: "ABP-123"}); err == nil {
 		t.Fatal("disabled javdb should not be used as a fallback")
+	}
+}
+
+func TestResolveAbandonsSlowSupplementalAfterRequiredFieldsComplete(t *testing.T) {
+	official := &sourceStub{id: "fanza", fetch: func(_ context.Context, code string) (domain.MovieMetadata, error) {
+		return completeFixture("fanza", code), nil
+	}}
+	catalogue := &sourceStub{id: "javdb", fetch: func(_ context.Context, code string) (domain.MovieMetadata, error) {
+		return completeFixture("javdb", code), nil
+	}}
+	slow := &sourceStub{id: "slow", fetch: func(ctx context.Context, _ string) (domain.MovieMetadata, error) {
+		<-ctx.Done()
+		return domain.MovieMetadata{}, ctx.Err()
+	}}
+
+	s := newTestService(t, official, catalogue, slow)
+	start := time.Now()
+	result, err := s.Resolve(t.Context(), domain.MovieRef{Code: "ABP-123"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("slow supplemental source was not abandoned: %v", elapsed)
+	}
+	if slow.calls.Load() != 1 {
+		t.Fatalf("slow source calls = %d, want 1", slow.calls.Load())
+	}
+	if len(result.Detail.Magnets) != 1 || result.Detail.Magnets[0].Hash != "1111111111111111111111111111111111111111" {
+		t.Fatalf("magnets = %+v", result.Detail.Magnets)
 	}
 }
 
@@ -731,5 +762,68 @@ func TestConfirmedMissIsCachedAndSourceSettingsValidate(t *testing.T) {
 	}
 	if err := s.UpdateSettings(t.Context(), []domain.SourceToggle{{ID: "unknown", Enabled: true}}); err == nil {
 		t.Fatal("unknown source accepted")
+	}
+}
+
+type headerSourceStub struct {
+	sourceStub
+	media      domain.Media
+	complete   bool
+	err        error
+	calls      int
+	mediaCalls int
+}
+
+func (s *headerSourceStub) MediaHeader(context.Context, string) (domain.Media, bool, error) {
+	s.calls++
+	return s.media, s.complete, s.err
+}
+
+func (s *headerSourceStub) Media(context.Context, string) (domain.Media, error) {
+	s.mediaCalls++
+	return domain.Media{Body: []byte("full")}, nil
+}
+
+type fullSourceStub struct{ sourceStub }
+
+func (*fullSourceStub) Media(context.Context, string) (domain.Media, error) {
+	return domain.Media{Body: []byte("full")}, nil
+}
+
+func TestImageHeaderUsesPrefixCapableSources(t *testing.T) {
+	streaming := &headerSourceStub{sourceStub: sourceStub{id: "official"}, media: domain.Media{Body: []byte("prefix")}}
+	service := newTestService(t, streaming)
+	media, complete, err := service.ImageHeader(t.Context(), domain.ImageCandidate{Provider: "official", URL: "https://example.test/a.jpg"})
+	if err != nil || complete || string(media.Body) != "prefix" || streaming.calls != 1 || streaming.mediaCalls != 0 {
+		t.Fatalf("header = %q complete=%v calls=%d mediaCalls=%d err=%v", media.Body, complete, streaming.calls, streaming.mediaCalls, err)
+	}
+}
+
+// Sources without prefix support keep the old full-download behavior.
+func TestImageHeaderFallsBackToFullImage(t *testing.T) {
+	full := &fullSourceStub{sourceStub{id: "official"}}
+	service := newTestService(t, full)
+	media, complete, err := service.ImageHeader(t.Context(), domain.ImageCandidate{Provider: "official", URL: "https://example.test/a.jpg"})
+	if err != nil || !complete || string(media.Body) != "full" {
+		t.Fatalf("fallback = %q complete=%v err=%v", media.Body, complete, err)
+	}
+}
+
+// A refused range request must not drop a candidate the plain download can serve.
+func TestImageHeaderFallsBackWhenProbingFails(t *testing.T) {
+	streaming := &headerSourceStub{sourceStub: sourceStub{id: "official"}, err: errors.New("range rejected")}
+	service := newTestService(t, streaming)
+	media, complete, err := service.ImageHeader(t.Context(), domain.ImageCandidate{Provider: "official", URL: "https://example.test/a.jpg"})
+	if err != nil || !complete || string(media.Body) != "full" || streaming.mediaCalls != 1 {
+		t.Fatalf("fallback = %q complete=%v mediaCalls=%d err=%v", media.Body, complete, streaming.mediaCalls, err)
+	}
+}
+
+func TestImageHeaderKeepsNotFoundWithoutRedownload(t *testing.T) {
+	streaming := &headerSourceStub{sourceStub: sourceStub{id: "official"}, err: ErrNotFound}
+	service := newTestService(t, streaming)
+	_, _, err := service.ImageHeader(t.Context(), domain.ImageCandidate{Provider: "official", URL: "https://example.test/a.jpg"})
+	if !errors.Is(err, ErrNotFound) || streaming.mediaCalls != 0 {
+		t.Fatalf("err = %v, mediaCalls = %d", err, streaming.mediaCalls)
 	}
 }

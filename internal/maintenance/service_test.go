@@ -332,37 +332,96 @@ func TestDataCleanupRetainsArtworkWhenCoverFinishesBetweenReferenceQueries(t *te
 	}
 }
 
-func TestPruneTasksDeletesOnlyOldFinishedScrapes(t *testing.T) {
+func TestDataCleanupReadsArtworkReferencesInBatches(t *testing.T) {
+	service := dataFixture(t)
+	ctx := t.Context()
+	firstFilmPage := dataArtwork(t, service, 100)
+	service.db.Movie.Create().SetCode("BATCH-000").
+		SetCover(firstFilmPage.Thumbnail).SetPoster(firstFilmPage.Poster).
+		SetFanarts([]string{firstFilmPage.Fanart}).ExecX(ctx)
+	films := make([]*ent.MovieCreate, 0, artworkReferenceBatchSize-1)
+	for index := 0; index < artworkReferenceBatchSize-1; index++ {
+		films = append(films, service.db.Movie.Create().SetCode(fmt.Sprintf("BATCH-%03d", index+1)))
+	}
+	service.db.Movie.CreateBulk(films...).ExecX(ctx)
+	lastFilmPage := dataArtwork(t, service, 110)
+	service.db.Movie.Create().SetCode("BATCH-LAST").
+		SetCover(lastFilmPage.Thumbnail).SetPoster(lastFilmPage.Poster).
+		SetFanarts([]string{lastFilmPage.Fanart}).ExecX(ctx)
+
+	jobs := make([]*ent.TaskCreate, 0, artworkReferenceBatchSize)
+	for index := 0; index < artworkReferenceBatchSize; index++ {
+		jobs = append(jobs, service.db.Task.Create().SetType("scrape").SetStatus(task.StatusQueued))
+	}
+	service.db.Task.CreateBulk(jobs...).ExecX(ctx)
+	lastTaskPage := dataArtwork(t, service, 120)
+	payload, err := tasks.EncodePayload(scrape.Payload{Artwork: &lastTaskPage})
+	if err != nil {
+		t.Fatal(err)
+	}
+	service.db.Task.Create().SetType("scrape").SetStatus(task.StatusQueued).SetPayload(payload).ExecX(ctx)
+
+	if _, err := service.ClearCache(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, artwork := range []mediaimage.Artwork{firstFilmPage, lastFilmPage, lastTaskPage} {
+		for _, url := range artworkURLs(artwork) {
+			if _, err := service.images.ReadURL(url); err != nil {
+				t.Fatalf("cleanup dropped artwork from a later reference page: %s %v", url, err)
+			}
+		}
+	}
+}
+
+func TestPruneTasksDeletesOnlyOldFinishedScrapesAndScans(t *testing.T) {
 	service := dataFixture(t)
 	ctx := t.Context()
 	old := time.Now().AddDate(0, 0, -31)
 	recent := time.Now().AddDate(0, 0, -1)
-	create := func(kind string, status task.Status, updated time.Time) *ent.Task {
+	create := func(kind string, status task.Status, updated time.Time, scanParent int) *ent.Task {
 		t.Helper()
-		record, err := service.db.Task.Create().SetType(kind).SetStatus(status).SetUpdatedAt(updated).Save(ctx)
+		builder := service.db.Task.Create().SetType(kind).SetStatus(status).SetUpdatedAt(updated)
+		if scanParent != 0 {
+			builder.SetPayload(json.RawMessage(fmt.Sprintf(`{"scan_task_id":%d}`, scanParent)))
+		}
+		record, err := builder.Save(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
 		return record
 	}
-	create(tasks.KindScrape.String(), task.StatusDone, old)
-	create(tasks.KindScrape.String(), task.StatusFailed, old)
-	recentScrape := create(tasks.KindScrape.String(), task.StatusDone, recent)
-	oldQueued := create(tasks.KindScrape.String(), task.StatusQueued, old)
-	oldRunning := create(tasks.KindScrape.String(), task.StatusRunning, old)
-	// Scan tasks outlive their completion: offline downloads, task grouping and
-	// pending export cleanup reference them.
-	oldScan := create(tasks.KindScan.String(), task.StatusDone, old)
+	create(tasks.KindScrape.String(), task.StatusDone, old, 0)
+	create(tasks.KindScrape.String(), task.StatusFailed, old, 0)
+	recentScrape := create(tasks.KindScrape.String(), task.StatusDone, recent, 0)
+	oldQueued := create(tasks.KindScrape.String(), task.StatusQueued, old, 0)
+	oldRunning := create(tasks.KindScrape.String(), task.StatusRunning, old, 0)
+
+	create(tasks.KindScan.String(), task.StatusDone, old, 0)
+	referencedScan := create(tasks.KindScan.String(), task.StatusDone, old, 0)
+	service.db.OfflineDownload.Create().SetHash("hash-1").SetScanTaskID(referencedScan.ID).ExecX(ctx)
+	activeChildScan := create(tasks.KindScan.String(), task.StatusDone, old, 0)
+	activeChild := create(tasks.KindScrape.String(), task.StatusQueued, old, activeChildScan.ID)
+	retryableChildScan := create(tasks.KindScan.String(), task.StatusDone, old, 0)
+	retryableChild := create(tasks.KindScrape.String(), task.StatusFailed, recent, retryableChildScan.ID)
+	oldFailedScan := create(tasks.KindScan.String(), task.StatusFailed, old, 0)
+	oldRunningScan := create(tasks.KindScan.String(), task.StatusRunning, old, 0)
+	finishedChildScan := create(tasks.KindScan.String(), task.StatusDone, old, 0)
+	finishedChild := create(tasks.KindScrape.String(), task.StatusDone, recent, finishedChildScan.ID)
 
 	removed, err := service.PruneTasks(ctx, time.Now().AddDate(0, 0, -30))
-	if err != nil || removed != 2 {
-		t.Fatalf("removed = %d, err = %v; want 2", removed, err)
+	if err != nil || removed != 4 {
+		t.Fatalf("removed = %d, err = %v; want 4", removed, err)
 	}
 	remaining, err := service.db.Task.Query().IDs(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := map[int]bool{recentScrape.ID: true, oldQueued.ID: true, oldRunning.ID: true, oldScan.ID: true}
+	want := map[int]bool{
+		recentScrape.ID: true, oldQueued.ID: true, oldRunning.ID: true,
+		referencedScan.ID: true, activeChildScan.ID: true, activeChild.ID: true,
+		retryableChildScan.ID: true, retryableChild.ID: true,
+		oldFailedScan.ID: true, oldRunningScan.ID: true, finishedChild.ID: true,
+	}
 	if len(remaining) != len(want) {
 		t.Fatalf("remaining tasks = %v, want %v", remaining, want)
 	}
@@ -370,5 +429,74 @@ func TestPruneTasksDeletesOnlyOldFinishedScrapes(t *testing.T) {
 		if !want[id] {
 			t.Fatalf("task %d should not survive pruning", id)
 		}
+	}
+}
+
+// Old completed scans are pruned across batch boundaries.
+func TestPruneTasksBatchesOldScans(t *testing.T) {
+	service := dataFixture(t)
+	ctx := t.Context()
+	old := time.Now().AddDate(0, 0, -31)
+	const count = taskPruneBatchSize + 5
+	for i := 0; i < count; i++ {
+		if err := service.db.Task.Create().SetType(tasks.KindScan.String()).
+			SetStatus(task.StatusDone).SetUpdatedAt(old).Exec(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	removed, err := service.PruneTasks(ctx, time.Now().AddDate(0, 0, -30))
+	if err != nil || removed != count {
+		t.Fatalf("removed = %d, err = %v; want %d", removed, err, count)
+	}
+	if remaining := service.db.Task.Query().CountX(ctx); remaining != 0 {
+		t.Fatalf("remaining tasks = %d, want 0", remaining)
+	}
+}
+
+func TestPruneExpiredMetadataCacheDeletesOnlyExpiredRows(t *testing.T) {
+	service := dataFixture(t)
+	ctx := t.Context()
+	now := time.Now()
+	create := func(provider, code string, expires time.Time) {
+		t.Helper()
+		if err := service.db.MetadataCache.Create().SetProvider(provider).SetCode(code).SetExpiresAt(expires).Exec(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	create("fanza", "ABP-001", now.Add(-time.Minute))
+	create("javdb", "ABP-001", now.Add(-time.Hour))
+	create("fanza", "ABP-002", now.Add(time.Hour))
+
+	removed, err := service.PruneExpiredMetadataCache(ctx, now)
+	if err != nil || removed != 2 {
+		t.Fatalf("removed=%d err=%v, want 2", removed, err)
+	}
+	remaining := service.db.MetadataCache.Query().AllX(ctx)
+	if len(remaining) != 1 || remaining[0].Provider != "fanza" || remaining[0].Code != "ABP-002" {
+		t.Fatalf("remaining = %+v, want only the unexpired row", remaining)
+	}
+	if removed, err := service.PruneExpiredMetadataCache(ctx, now); err != nil || removed != 0 {
+		t.Fatalf("second prune removed=%d err=%v, want 0", removed, err)
+	}
+}
+
+func TestPruneExpiredMetadataCacheDrainsMultipleBatches(t *testing.T) {
+	service := dataFixture(t)
+	ctx := t.Context()
+	now := time.Now()
+	builders := make([]*ent.MetadataCacheCreate, metadataCachePruneBatchSize+1)
+	for i := range builders {
+		builders[i] = service.db.MetadataCache.Create().
+			SetProvider("fanza").SetCode(fmt.Sprintf("ABP-%03d", i)).SetExpiresAt(now.Add(-time.Minute))
+	}
+	if err := service.db.MetadataCache.CreateBulk(builders...).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	removed, err := service.PruneExpiredMetadataCache(ctx, now)
+	if err != nil || removed != metadataCachePruneBatchSize+1 {
+		t.Fatalf("removed=%d err=%v, want %d", removed, err, metadataCachePruneBatchSize+1)
+	}
+	if count := service.db.MetadataCache.Query().CountX(ctx); count != 0 {
+		t.Fatalf("%d expired rows survived", count)
 	}
 }

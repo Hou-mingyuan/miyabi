@@ -26,6 +26,7 @@ import (
 	mediaimage "github.com/ppxb/miyabi/internal/image"
 	"github.com/ppxb/miyabi/internal/javbus"
 	"github.com/ppxb/miyabi/internal/library"
+	"github.com/ppxb/miyabi/internal/library/scan"
 	"github.com/ppxb/miyabi/internal/library/scrape"
 	"github.com/ppxb/miyabi/internal/maintenance"
 	"github.com/ppxb/miyabi/internal/metadata"
@@ -50,6 +51,8 @@ const (
 	// Finished tasks older than the retention window are pruned daily.
 	taskRetention     = 30 * 24 * time.Hour
 	taskPruneInterval = 24 * time.Hour
+	// Expired metadata cache rows are pruned daily.
+	metadataCachePruneInterval = 24 * time.Hour
 	// Bound a remote offline submission after detaching from its caller.
 	offlineSubmitTimeout = 2 * time.Minute
 )
@@ -76,8 +79,9 @@ type App struct {
 
 // New initializes all services, database connections, and registers task handlers.
 // cfg must be initialized by config.Load or supplied with explicit configuration.
-func New(cfg *config.Config, logger *slog.Logger) (_ *App, err error) {
-	ctx := context.Background()
+// ctx covers startup work such as database migrations, so cancelling it aborts
+// a slow startup instead of blocking process exit.
+func New(ctx context.Context, cfg *config.Config, logger *slog.Logger) (_ *App, err error) {
 	var cleanup []func()
 	defer func() {
 		if err != nil {
@@ -105,7 +109,7 @@ func New(cfg *config.Config, logger *slog.Logger) (_ *App, err error) {
 		return nil, fmt.Errorf("initialize drive service: %w", err)
 	}
 	cleanup = append(cleanup, driveSvc.Close)
-	sourceSvc := source.New(store.Client, driveSvc)
+	sourceSvc := source.New(store.Client, driveSvc, logger)
 
 	images, err := mediaimage.NewCache(cfg.DataDir)
 	if err != nil {
@@ -115,12 +119,19 @@ func New(cfg *config.Config, logger *slog.Logger) (_ *App, err error) {
 	exportMgr := export.NewManager(export.Config{
 		EmbyDir: cfg.EmbyDir, PublicURL: cfg.PublicURL, STRMToken: cfg.STRMToken,
 	})
+	driveSvc.SetExportDir(func() string { return exportMgr.Config().EmbyDir })
 	playSvc := playback.New(store.Client, driveSvc, 8*time.Hour, sourceSvc.LocalRoots)
 	libSvc := library.New(store.Client, driveSvc, taskSvc, images, library.Options{
 		ExportManager: exportMgr,
 		Sources:       sourceSvc.LibrarySources,
 		LocalSources:  sourceSvc.LocalTargets,
+		// Cloud-provider risk control is account-wide; pause the scan between
+		// directory pages without slowing normal browsing or playback.
+		Pacing: scan.NewCooldownPacing(100, time.Minute, 3*time.Minute),
 	})
+	// Saving sources queues an incremental scan from the source service, which
+	// is constructed first because the library reads its source list.
+	sourceSvc.SetSyncScheduler(libSvc)
 	javbusClient, err := javbus.New(javbus.Options{Proxy: networkSvc.ProxyManager()})
 	if err != nil {
 		return nil, err
@@ -180,6 +191,10 @@ func New(cfg *config.Config, logger *slog.Logger) (_ *App, err error) {
 		return nil, err
 	}
 	cleanup = append(cleanup, metadataSvc.Close)
+	// Discover details compose multi-source metadata with catalogue data and
+	// local recommendations; metadata is built after the catalogue because its
+	// JavDB provider consumes catalogue magnets.
+	catalogueSvc.SetMetadataResolver(metadataSvc)
 
 	offlineSvc := offline.New(store.Client, catalogueSvc, driveSvc, taskSvc, libSvc, metadataSvc, offlineSubmitTimeout)
 	gfriendsClient := gfriends.New(cfg.DataDir, &http.Client{
@@ -194,21 +209,6 @@ func New(cfg *config.Config, logger *slog.Logger) (_ *App, err error) {
 		actors.NewAVLeague(networkSvc.ProxyManager()),
 		actors.NewMinNano(networkSvc.ProxyManager()),
 	)
-	// Re-fetch provider aliases once for profiles enriched before aliases were
-	// captured; their next detail view then merges any profile they identify.
-	// Run this before reconciliation, which adds aliases of its own.
-	if reset, err := actorsSvc.BackfillActorAliases(ctx); err != nil {
-		logger.Warn("queue actor alias backfill failed", "error", err)
-	} else if reset > 0 {
-		logger.Info("queued actor alias backfill", "profiles", reset)
-	}
-	// Split compound provider names and merge profiles whose spellings overlap
-	// before any scrape can link new actors to a stale duplicate.
-	if merged, err := actorsSvc.ReconcileIdentities(ctx); err != nil {
-		logger.Warn("reconcile actor identities failed", "error", err)
-	} else if merged > 0 {
-		logger.Info("merged duplicate actor profiles", "count", merged)
-	}
 	monitorSvc := monitor.New(store.Client, catalogueSvc, fanza, followedActor(actorsSvc), taskSvc)
 	embySvc, err := emby.NewService(ctx, store.Client, emby.Config{
 		LocalDir:  cfg.EmbyDir,
@@ -260,6 +260,7 @@ func New(cfg *config.Config, logger *slog.Logger) (_ *App, err error) {
 		Logs:           maintenanceSvc,
 		Network:        networkSvc,
 		Emby:           embySvc,
+		JavDB:          catalogueSvc,
 		Sources:        sourceSvc,
 		Actors:         actorsSvc,
 		Subtitles:      subtitleSvc,
@@ -297,8 +298,8 @@ func New(cfg *config.Config, logger *slog.Logger) (_ *App, err error) {
 
 // start runs the startup side effects that New deliberately leaves out: the
 // account token refresh loop, the startup scans and the STRM rewrite. Sources
-// only get an incremental sync: new files are still discovered, but existing
-// movies are not all re-scraped on every start.
+// get a catalog sync: the root listing discovers new folders, while already
+// indexed movies are not re-listed or re-scraped on every start.
 func (a *App) start(ctx context.Context) {
 	a.driveSvc.StartAccountRefresh(ctx)
 	if err := a.library.ScheduleLocalScan(ctx); err != nil {
@@ -312,11 +313,48 @@ func (a *App) start(ctx context.Context) {
 	}
 }
 
-// Run runs the startup side effects, starts the task pools, the periodic
-// workers and the HTTP server, then blocks until ctx is cancelled or one of
-// them fails. Every exit path shuts the server down gracefully and waits for
-// the workers before returning.
+// runActorIdentityMaintenance performs the one-time actor alias backfill and
+// full identity reconciliation after the HTTP server starts. Both passes can
+// scan the whole actor catalog, so keeping them off the startup path avoids
+// delaying the listener and first paint.
+func (a *App) runActorIdentityMaintenance(ctx context.Context) {
+	started := time.Now()
+	a.logger.Info("actor identity maintenance started")
+	reset, err := a.actorsSvc.BackfillActorAliases(ctx)
+	if err != nil {
+		a.logger.WarnContext(ctx, "actor alias backfill failed", "error", err)
+	} else if reset > 0 {
+		a.logger.InfoContext(ctx, "queued actor alias backfill", "profiles", reset)
+	}
+	if ctx.Err() != nil {
+		a.logger.InfoContext(ctx, "actor identity maintenance stopped", "duration", time.Since(started))
+		return
+	}
+	merged, err := a.actorsSvc.ReconcileIdentities(ctx)
+	if err != nil {
+		a.logger.WarnContext(ctx, "reconcile actor identities failed", "error", err)
+	} else if merged > 0 {
+		a.logger.InfoContext(ctx, "merged duplicate actor profiles", "count", merged)
+	}
+	a.logger.InfoContext(ctx, "actor identity maintenance finished",
+		"duration", time.Since(started), "aliases_reset", reset, "profiles_merged", merged)
+}
+
+// Run binds the listening socket first, then runs the startup side effects,
+// starts the task pools, the periodic workers and the HTTP server, and blocks
+// until ctx is cancelled or one of them fails. Binding before the side effects
+// means a port conflict exits immediately instead of after scans and syncs
+// have already been queued. Every exit path shuts the server down gracefully
+// and waits for the workers before returning.
 func (a *App) Run(ctx context.Context) error {
+	listener, err := net.Listen("tcp", a.cfg.Listen)
+	if err != nil {
+		return fmt.Errorf("listen on %s: %w", a.cfg.Listen, err)
+	}
+	// Serve stops closing the listener once shutdown begins, so close it on
+	// every path, including a shutdown that races ahead of Serve.
+	defer listener.Close()
+
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	a.server.BaseContext = func(net.Listener) context.Context { return ctx }
@@ -355,12 +393,31 @@ func (a *App) Run(ctx context.Context) error {
 			return nil
 		})
 	})
+	workers.Go(func() {
+		tasks.RunPeriodic(ctx, a.logger, "prune expired metadata cache", metadataCachePruneInterval, nil, func(ctx context.Context) error {
+			removed, err := a.maintenance.PruneExpiredMetadataCache(ctx, time.Now())
+			if err != nil {
+				return err
+			}
+			if removed > 0 {
+				a.logger.InfoContext(ctx, "pruned expired metadata cache", "count", removed)
+			}
+			return nil
+		})
+	})
+	workers.Go(func() {
+		tasks.RunPeriodic(ctx, a.logger, "sweep thumbnail cache", mediaimage.ThumbnailSweepInterval, nil, a.maintenance.SweepThumbnails)
+	})
 
 	serverError := make(chan error, 1)
 	go func() {
 		a.logger.Info("HTTP server started", "address", a.cfg.Listen)
-		serverError <- a.server.ListenAndServe()
+		serverError <- a.server.Serve(listener)
 	}()
+
+	workers.Go(func() {
+		a.runActorIdentityMaintenance(ctx)
+	})
 
 	var runError error
 	select {

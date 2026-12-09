@@ -44,11 +44,11 @@ func TestActorSync_FindAvatarFallsBackToJavDBMedia(t *testing.T) {
 		}
 		return want, nil
 	})
-	got, found, err := svc.findAvatar(t.Context(), nil, media, "三上悠亜")
+	got, found, err := svc.findAvatar(t.Context(), nil, media, "三上悠亜", testCatalog(t, svc))
 	if err != nil || !found || got.ContentType != want.ContentType || !bytes.Equal(got.Body, want.Body) {
 		t.Fatalf("findAvatar = %+v, %v", got, found)
 	}
-	if _, found, err := svc.findAvatar(t.Context(), nil, media, "未知演员"); found || err != nil {
+	if _, found, err := svc.findAvatar(t.Context(), nil, media, "未知演员", testCatalog(t, svc)); found || err != nil {
 		t.Fatal("unknown actor produced an avatar")
 	}
 }
@@ -70,7 +70,7 @@ func TestActorSync_FindAvatarSkipsEmptyAvatarRows(t *testing.T) {
 		}
 		return domain.Media{ContentType: "image/jpeg", Body: []byte("avatar")}, nil
 	})
-	got, found, err := svc.findAvatar(t.Context(), nil, media, "Fixture Actor")
+	got, found, err := svc.findAvatar(t.Context(), nil, media, "Fixture Actor", testCatalog(t, svc))
 	if err != nil || !found || string(got.Body) != "avatar" {
 		t.Fatalf("findAvatar = %+v, found=%v err=%v", got, found, err)
 	}
@@ -97,7 +97,7 @@ func TestActorSync_FindAvatarTriesLaterActorRows(t *testing.T) {
 		}
 		return domain.Media{ContentType: "image/jpeg", Body: []byte("fallback")}, nil
 	})
-	got, found, err := svc.findAvatar(t.Context(), nil, media, "Fallback Actor")
+	got, found, err := svc.findAvatar(t.Context(), nil, media, "Fallback Actor", testCatalog(t, svc))
 	if err != nil || !found || string(got.Body) != "fallback" {
 		t.Fatalf("findAvatar = %+v, found=%v err=%v", got, found, err)
 	}
@@ -107,6 +107,15 @@ type avatarResolverFunc func(context.Context, int) (domain.Media, bool, error)
 
 func (f avatarResolverFunc) Avatar(ctx context.Context, pid int) (domain.Media, bool, error) {
 	return f(ctx, pid)
+}
+
+func testCatalog(t *testing.T, svc *actorSync) *actorCatalog {
+	t.Helper()
+	catalog, err := svc.loadCatalog(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return catalog
 }
 
 // A known actor uses the app's own avatar chain, so Emby shows what the UI shows.
@@ -131,7 +140,7 @@ func TestActorSync_FindAvatarUsesAppChainForKnownProfile(t *testing.T) {
 		t.Error("scraped avatar used instead of the app chain")
 		return domain.Media{}, nil
 	})
-	got, found, err := svc.findAvatar(ctx, nil, media, "三上悠亜")
+	got, found, err := svc.findAvatar(ctx, nil, media, "三上悠亜", testCatalog(t, svc))
 	if err != nil || !found || string(got.Body) != "profile-avatar" {
 		t.Fatalf("findAvatar = %+v, found=%v err=%v", got, found, err)
 	}
@@ -147,9 +156,7 @@ func TestActorSync_FindAvatarMatchesRenamedProfile(t *testing.T) {
 	}
 	defer store.Close()
 	profile := store.Client.ActorProfile.Create().SetMatchKey("瀬戸環奈").SetName("瀬戸環奈").SaveX(ctx)
-	store.Client.ActorProfile.UpdateOneID(profile.ID).AddAliasIDs(
-		store.Client.ActorAlias.Create().SetAlias("Kanna Seto").SetNormalized("kannaseto").SaveX(ctx).ID,
-	).ExecX(ctx)
+	store.Client.ActorAlias.Create().SetActorID(profile.ID).SetAlias("Kanna Seto").SetNormalized("kannaseto").SaveX(ctx)
 	store.Client.Actor.Create().SetProvider("duga").SetSourceID("e1").SetName("Kanna Seto").
 		SetProfileID(profile.ID).ExecX(ctx)
 
@@ -163,7 +170,7 @@ func TestActorSync_FindAvatarMatchesRenamedProfile(t *testing.T) {
 		t.Error("scraped avatar used instead of the app chain")
 		return domain.Media{}, nil
 	})
-	got, found, err := svc.findAvatar(ctx, nil, media, "瀬戸環奈")
+	got, found, err := svc.findAvatar(ctx, nil, media, "瀬戸環奈", testCatalog(t, svc))
 	if err != nil || !found || string(got.Body) != "renamed-profile-avatar" {
 		t.Fatalf("findAvatar = %+v, found=%v err=%v", got, found, err)
 	}
@@ -191,7 +198,7 @@ func TestActorSync_FindAvatarFallsBackWhenProfileHasNoAvatar(t *testing.T) {
 		}
 		return domain.Media{ContentType: "image/jpeg", Body: []byte("scraped")}, nil
 	})
-	got, found, err := svc.findAvatar(ctx, nil, media, "三上悠亜")
+	got, found, err := svc.findAvatar(ctx, nil, media, "三上悠亜", testCatalog(t, svc))
 	if err != nil || !found || string(got.Body) != "scraped" {
 		t.Fatalf("findAvatar = %+v, found=%v err=%v", got, found, err)
 	}
@@ -219,7 +226,7 @@ func TestActorSync_NegativeCache(t *testing.T) {
 	})
 
 	// First lookup: not found, marks negative cache
-	_, found, err := svc.findAvatar(t.Context(), nil, media, actorName)
+	_, found, err := svc.findAvatar(t.Context(), nil, media, actorName, testCatalog(t, svc))
 	if err != nil || found {
 		t.Fatal("expected avatar not found")
 	}
@@ -234,7 +241,7 @@ func TestActorSync_NegativeCache(t *testing.T) {
 		SetAvatar("https://example.com/avatar.jpg").ExecX(t.Context())
 
 	// Second lookup: hits negative cache, does not query DB or media fetcher
-	_, found, err = svc.findAvatar(t.Context(), nil, media, actorName)
+	_, found, err = svc.findAvatar(t.Context(), nil, media, actorName, testCatalog(t, svc))
 	if found {
 		t.Fatal("expected negative cache to return false without looking up")
 	}
@@ -249,7 +256,7 @@ func TestActorSync_NegativeCache(t *testing.T) {
 	}
 
 	// Third lookup: cache cleared, finds actor
-	_, found, err = svc.findAvatar(t.Context(), nil, media, actorName)
+	_, found, err = svc.findAvatar(t.Context(), nil, media, actorName, testCatalog(t, svc))
 	if !found {
 		t.Fatal("expected avatar found after clearing negative cache")
 	}

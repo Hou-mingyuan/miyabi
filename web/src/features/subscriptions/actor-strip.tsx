@@ -1,9 +1,9 @@
-import { useScrollFade } from '@animate-ui/react/primitives/effects/scroll-fade'
 import { UserRoundIcon } from 'lucide-react'
 import { useEffect, useRef } from 'react'
 
 import type { SubscriptionItem } from '@/api/subscriptions'
-import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar'
+import { ActorAvatar } from '@/components/actor-avatar'
+import { Button } from '@/components/ui/button'
 import { cn } from 'cn'
 
 // One row of followed actors. A vertical wheel scrolls it sideways until an
@@ -18,7 +18,6 @@ export function ActorStrip({
   onSelect: (id: number | null) => void
 }) {
   const ref = useRef<HTMLDivElement>(null)
-  useScrollFade(ref, { orientation: 'horizontal' })
 
   useEffect(() => {
     const element = ref.current
@@ -42,30 +41,28 @@ export function ActorStrip({
   }, [])
 
   return (
-    <div ref={ref} className="flex gap-4 overflow-x-auto pb-2">
+    <div ref={ref} className="scroll-fade-x flex gap-4 overflow-x-auto pb-2">
       {actors.map(actor => {
         const selected = actor.id === selectedID
         return (
-          <button
+          <Button
             key={actor.id}
             type="button"
+            variant="ghost"
             title={actor.title}
             aria-pressed={selected}
-            className="flex w-20 shrink-0 flex-col items-center gap-2 rounded-xl p-1 outline-ring"
+            className="h-auto w-20 flex-col gap-2 rounded-xl p-1"
             onClick={() => onSelect(selected ? null : actor.id)}
           >
-            <Avatar
-              key={actor.cover}
+            <ActorAvatar
+              name={actor.title}
+              avatar={actor.cover}
               className={cn(
                 'size-16 ring-2 ring-offset-2 ring-offset-background transition',
                 selected ? 'ring-primary' : 'ring-transparent'
               )}
-            >
-              {actor.cover ? <AvatarImage src={actor.cover} alt={actor.title} /> : null}
-              <AvatarFallback>
-                <UserRoundIcon className="size-6" />
-              </AvatarFallback>
-            </Avatar>
+              fallback={<UserRoundIcon className="size-6" />}
+            />
             <span
               className={cn(
                 'w-full truncate text-center text-xs',
@@ -74,7 +71,7 @@ export function ActorStrip({
             >
               {actor.title}
             </span>
-          </button>
+          </Button>
         )
       })}
     </div>

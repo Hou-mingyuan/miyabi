@@ -21,7 +21,7 @@ beforeEach(() => {
   >)
 })
 
-test('saved library metadata renders without a JavDB identity or lookup', () => {
+test('saved library metadata renders without a catalogue lookup', () => {
   vi.mocked(useLibraryMovie, { partial: true }).mockReturnValue({
     data: {
       library_id: 42,
@@ -58,10 +58,12 @@ test('saved library metadata renders without a JavDB identity or lookup', () => 
     } satisfies LibraryMovieDetail,
     isPending: false
   })
-  const html = renderToStaticMarkup(<MovieDetailContent movie={{ libraryId: 42 }} />)
+  const html = renderToStaticMarkup(
+    <MovieDetailContent movie={{ libraryId: 42, code: 'ABP-123' }} />
+  )
   expect(useLibraryMovie).toHaveBeenCalledWith(42)
   expect(useDiscoverMovie).not.toHaveBeenCalled()
-  expect(useDiscoverMagnets).not.toHaveBeenCalled()
+  expect(useDiscoverMagnets).toHaveBeenCalledWith('ABP-123', 'ABP-123')
   expect(useRecordMovieView).not.toHaveBeenCalled()
   expect(html).toContain('Saved title')
   expect(html).toContain('Saved actor')
@@ -78,14 +80,29 @@ test('library preview URLs keep their own provider route and revision', () => {
   expect(imageURL('/api/library/movies/42/previews/0/../../other')).toContain('/api/image?')
 })
 
+test('library magnets start from the target code while detail is pending', () => {
+  vi.mocked(useLibraryMovie, { partial: true }).mockReturnValue({ isPending: true })
+  renderToStaticMarkup(<MovieDetailContent movie={{ libraryId: 42, code: 'ABP-123' }} />)
+  expect(useLibraryMovie).toHaveBeenCalledWith(42)
+  expect(useDiscoverMagnets).toHaveBeenCalledWith('ABP-123', 'ABP-123')
+})
+
 test('known identities open details by id', () => {
   renderToStaticMarkup(<MovieDetailContent movie={{ id: 'catalogue-movie' }} />)
-  expect(useDiscoverMovie).toHaveBeenCalledWith('catalogue-movie', undefined)
+  expect(useDiscoverMovie).toHaveBeenCalledWith('catalogue-movie', undefined, undefined)
 })
 
 test('code targets open detail directly by code without a lookup step', () => {
   renderToStaticMarkup(<MovieDetailContent movie={{ code: 'ABP-123' }} />)
-  expect(useDiscoverMovie).toHaveBeenCalledWith('ABP-123', 'ABP-123')
-  expect(useDiscoverMagnets).toHaveBeenCalledWith('ABP-123', 'ABP-123')
+  expect(useDiscoverMovie).toHaveBeenCalledWith('ABP-123', 'ABP-123', undefined)
+  expect(useDiscoverMagnets).toHaveBeenCalledWith('ABP-123', 'ABP-123', undefined)
   expect(useRecordMovieView).toHaveBeenCalledWith('ABP-123')
+})
+
+test('identified targets forward the known JavDB id to the magnet lookup', () => {
+  renderToStaticMarkup(
+    <MovieDetailContent movie={{ id: 'catalogue-movie', code: 'ABP-123', javdbId: 'JAVDB-1' }} />
+  )
+  expect(useDiscoverMovie).toHaveBeenCalledWith('catalogue-movie', 'ABP-123', 'JAVDB-1')
+  expect(useDiscoverMagnets).toHaveBeenCalledWith('catalogue-movie', 'ABP-123', 'JAVDB-1')
 })

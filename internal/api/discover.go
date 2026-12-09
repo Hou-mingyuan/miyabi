@@ -2,7 +2,7 @@ package api
 
 import (
 	"context"
-	"net/http"
+	"fmt"
 
 	"github.com/gin-gonic/gin"
 	"github.com/ppxb/miyabi/internal/catalogue"
@@ -13,12 +13,13 @@ import (
 
 type CatalogueManager interface {
 	Browse(context.Context, domain.BrowseOptions) ([]catalogue.Movie, error)
+	BrowsePage(context.Context, domain.BrowseOptions) (catalogue.MoviePage, error)
 	MovieDetail(context.Context, string) (catalogue.MovieDetail, error)
 	MovieStates(context.Context, []catalogue.MovieIdentity) ([]catalogue.MovieStateItem, error)
 	MagnetsByCode(ctx context.Context, code, javdbID string) ([]catalogue.Magnet, error)
-	Tags(context.Context, domain.Zone) ([]domain.TagCategory, error)
 	Media(context.Context, string) (domain.Media, error)
-	LocalRecommendations(context.Context, domain.MovieMetadata) ([]domain.MovieReference, []domain.MovieReference, error)
+	DetailWithRecommendations(context.Context, string, string) (catalogue.MovieDetail, error)
+	AttachRecommendations(context.Context, domain.MovieMetadata, *domain.MovieDetail)
 	MagnetSourceSettings() []domain.SourceToggle
 	UpdateMagnetSourceSettings(context.Context, []domain.SourceToggle) error
 }
@@ -34,10 +35,10 @@ type MediaFetcher interface {
 }
 
 type discoverBrowseQuery struct {
-	Zone       string   `form:"zone" binding:"excluded_with=EntityType,omitempty,oneof=censored uncensored western fc2 anime"`
+	Zone       string   `form:"zone" binding:"excluded_with=EntityType,omitempty"`
 	EntityType string   `form:"entity_type" binding:"required_with=EntityID,omitempty,oneof=actor series maker director"`
 	EntityID   string   `form:"entity_id" binding:"required_with=EntityType"`
-	Main       []string `form:"main" binding:"omitempty,dive,oneof=p m c s i v"`
+	Main       []string `form:"main" binding:"omitempty,dive,required"`
 	TagIDs     []string `form:"tag_id" binding:"excluded_with=EntityType,omitempty,dive,required"`
 	Year       string   `form:"year" binding:"excluded_with=EntityType,omitempty,len=4,numeric"`
 	Month      string   `form:"month" binding:"excluded_with=EntityType,omitempty,oneof=1 2 3 4 5 6 7 8 9 10 11 12"`
@@ -48,7 +49,30 @@ type discoverBrowseQuery struct {
 }
 
 type discoverTagsQuery struct {
-	Zone string `form:"zone,default=censored" binding:"oneof=censored uncensored western fc2 anime"`
+	Zone string `form:"zone,default=censored"`
+}
+
+func (q discoverBrowseQuery) validate() error {
+	if err := validateDiscoverZone(q.Zone); err != nil {
+		return err
+	}
+	for _, main := range q.Main {
+		if !domain.IsMainCategory(main) {
+			return fmt.Errorf("通用筛选无效：%s", main)
+		}
+	}
+	return nil
+}
+
+func (q discoverTagsQuery) validate() error {
+	return validateDiscoverZone(q.Zone)
+}
+
+func validateDiscoverZone(zone string) error {
+	if zone != "" && !domain.IsMovieZone(zone) {
+		return fmt.Errorf("影片分区无效：%s", zone)
+	}
+	return nil
 }
 
 type movieURI struct {
@@ -75,13 +99,42 @@ type imageQuery struct {
 	Width int    `form:"w" binding:"omitempty,min=1,max=1600"`
 }
 
+func discoverTagsHandler(discover CatalogueManager) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		query, ok := bindQuery[discoverTagsQuery](c)
+		if !ok {
+			return
+		}
+		if err := query.validate(); err != nil {
+			c.Error(badRequest(err))
+			return
+		}
+		tagger, ok := discover.(interface {
+			Tags(context.Context, domain.Zone) ([]domain.TagCategory, error)
+		})
+		if !ok {
+			respond(c, nil, domain.E(domain.KindUnexpected, "JavDB 分类不可用", nil))
+			return
+		}
+		categories, err := tagger.Tags(c.Request.Context(), domain.Zone(query.Zone))
+		respond(c, categories, err)
+	}
+}
+
 func discoverBrowseHandler(discover CatalogueManager) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		query, ok := bindQuery[discoverBrowseQuery](c)
 		if !ok {
 			return
 		}
-		movies, err := discover.Browse(c.Request.Context(), domain.BrowseOptions{
+		if err := query.validate(); err != nil {
+			c.Error(badRequest(err))
+			return
+		}
+		page, err := discover.BrowsePage(c.Request.Context(), domain.BrowseOptions{
+			// Only category browse (zone/tag/year/month) may use the account
+			// token; latest/upcoming and entity listings stay anonymous.
+			UseAccount: query.EntityType == "" && (query.Zone != "" || len(query.TagIDs) > 0 || query.Year != "" || query.Month != ""),
 			Zone:       domain.Zone(query.Zone),
 			EntityType: domain.EntityType(query.EntityType),
 			EntityID:   query.EntityID,
@@ -94,10 +147,12 @@ func discoverBrowseHandler(discover CatalogueManager) gin.HandlerFunc {
 			Page:       query.Page,
 			Limit:      query.Limit,
 		})
-		if err == nil {
-			trimBrowseMovies(movies)
+		if err != nil {
+			respond(c, nil, err)
+			return
 		}
-		respond(c, movies, err)
+		trimBrowseMovies(page.Movies)
+		respond(c, page, nil)
 	}
 }
 
@@ -119,10 +174,11 @@ func trimBrowseMovies(movies []catalogue.Movie) {
 }
 
 type discoverMovieQuery struct {
-	Code string `form:"code" binding:"omitempty,max=200"`
+	Code    string `form:"code" binding:"omitempty,max=200"`
+	JavdbID string `form:"javdb_id" binding:"omitempty,max=64"`
 }
 
-func discoverMovieHandler(discover CatalogueManager, metadata MetadataManager) gin.HandlerFunc {
+func discoverMovieHandler(discover CatalogueManager) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		uri, ok := bindURI[movieURI](c)
 		if !ok {
@@ -132,44 +188,12 @@ func discoverMovieHandler(discover CatalogueManager, metadata MetadataManager) g
 		if !ok {
 			return
 		}
-		// The discover identity is the normalized code. Detail resolves from the
-		// multi-source metadata layer with JavDB excluded, using the explicit
-		// code when supplied and falling back to the path id otherwise.
-		code := codeid.Normalize(query.Code)
-		if code == "" {
-			code = codeid.Normalize(uri.ID)
+		detailID := uri.ID
+		if query.JavdbID != "" {
+			detailID = query.JavdbID
 		}
-		if code != "" && codeid.Valid(code) {
-			meta, err := metadata.ResolveExcept(c.Request.Context(), domain.MovieRef{Code: code}, "javdb")
-			if err != nil {
-				respond(c, nil, err)
-				return
-			}
-			detail := catalogue.ProjectMetadataDetail(meta)
-			// Recommendations come solely from already-indexed data, matched by
-			// this movie's metadata; never from the source's suggestion lists.
-			if actors, related, recErr := discover.LocalRecommendations(c.Request.Context(), meta); recErr != nil {
-				c.Error(recErr)
-			} else {
-				detail.ActorMovies = actors
-				detail.RelatedMovies = related
-			}
-			respond(c, detail, nil)
-			return
-		}
-		movie, err := discover.MovieDetail(c.Request.Context(), uri.ID)
-		respond(c, movie, err)
-	}
-}
-
-func discoverTagsHandler(discover CatalogueManager) gin.HandlerFunc {
-	return func(c *gin.Context) {
-		query, ok := bindQuery[discoverTagsQuery](c)
-		if !ok {
-			return
-		}
-		categories, err := discover.Tags(c.Request.Context(), domain.Zone(query.Zone))
-		respond(c, categories, err)
+		detail, err := discover.DetailWithRecommendations(c.Request.Context(), detailID, query.Code)
+		respond(c, detail, err)
 	}
 }
 
@@ -209,29 +233,12 @@ func imageHandler(discover MediaFetcher, images *mediaimage.Cache) gin.HandlerFu
 		if !ok {
 			return
 		}
-		var key string
-		if query.Width > 0 {
-			key = mediaimage.ThumbnailKey(query.URL, query.Width)
-			if body, err := images.Read(key); err == nil {
-				c.Header("Cache-Control", "public, max-age=86400")
-				c.Data(http.StatusOK, "image/jpeg", body)
-				return
-			}
-		}
-		media, err := discover.Media(c.Request.Context(), query.URL)
+		media, err := images.Thumbnail(c.Request.Context(), query.URL, query.Width, discover.Media)
 		if err != nil {
 			c.Error(err)
 			return
 		}
-		contentType := media.ContentType
-		if query.Width > 0 {
-			if body, resized := mediaimage.Thumbnail(media.Body, query.Width); resized {
-				media.Body, contentType = body, "image/jpeg"
-				_ = images.Write(key, body)
-			}
-		}
-		c.Header("Cache-Control", "public, max-age=86400")
-		c.Data(http.StatusOK, contentType, media.Body)
+		writeCachedImage(c, media.Body, media.ContentType, 86400)
 	}
 }
 

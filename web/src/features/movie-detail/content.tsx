@@ -12,16 +12,21 @@ import { MovieRecommendations } from './recommendations'
 import { MovieDetailSkeleton } from './skeleton'
 
 export function MovieDetailContent({ movie }: { movie: MovieDetailTarget }) {
-  if ('libraryId' in movie) return <LibraryMovieDetail movieId={movie.libraryId} />
+  if ('libraryId' in movie) {
+    return <LibraryMovieDetail libraryId={movie.libraryId} code={movie.code} />
+  }
   return 'id' in movie ? (
-    <IdentifiedMovieDetail movieId={movie.id} code={movie.code} />
+    <IdentifiedMovieDetail movieId={movie.id} code={movie.code} javdbId={movie.javdbId} />
   ) : (
-    <IdentifiedMovieDetail movieId={movie.code} code={movie.code} />
+    <IdentifiedMovieDetail movieId={movie.code} code={movie.code} javdbId={movie.javdbId} />
   )
 }
 
-function LibraryMovieDetail({ movieId }: { movieId: number }) {
-  const detail = useLibraryMovie(movieId)
+function LibraryMovieDetail({ libraryId, code }: { libraryId: number; code: string }) {
+  const detail = useLibraryMovie(libraryId)
+  // The magnet lookup only needs the catalogue number, so start it alongside
+  // the detail request instead of waiting for the saved metadata.
+  const magnets = useDiscoverMagnets(code, code)
   if (detail.isPending) return <MovieDetailSkeleton />
   if (!detail.data) {
     return (
@@ -40,7 +45,9 @@ function LibraryMovieDetail({ movieId }: { movieId: number }) {
       fetching={detail.isFetching}
       onRetry={() => void detail.refetch()}
     >
-      {detail.data.id ? <LibraryCatalogueExtras movie={detail.data} /> : null}
+      {detail.data.id ? (
+        <LibraryCatalogueExtras movie={detail.data} magnets={magnets} />
+      ) : null}
     </CatalogueSections>
   )
 }
@@ -49,8 +56,8 @@ function MoviePlot({ plot }: { plot?: string }) {
   if (!plot) return null
   return (
     <section className="space-y-2">
-      <h2 className="text-sm font-semibold">简介</h2>
-      <p className="text-sm leading-6 whitespace-pre-line text-muted-foreground">{plot}</p>
+      <h2 className="text-xl font-semibold">简介</h2>
+      <p className="text-sm leading-6 whitespace-pre-line">{plot}</p>
     </section>
   )
 }
@@ -92,12 +99,13 @@ function CatalogueSections({
 
 // Extras stay local to the saved library detail: the server fills the
 // recommendations from saved metadata, so no catalogue request is needed.
-function LibraryCatalogueExtras({ movie }: { movie: LibraryMovieDetailData }) {
-  const magnets = useDiscoverMagnets(
-    movie.id,
-    movie.code,
-    movie.sources?.find(source => source.provider === 'javdb' && source.id)?.id
-  )
+function LibraryCatalogueExtras({
+  movie,
+  magnets
+}: {
+  movie: LibraryMovieDetailData
+  magnets: ReturnType<typeof useDiscoverMagnets>
+}) {
   useRecordMovieView(movie.id)
   return (
     <>
@@ -108,9 +116,17 @@ function LibraryCatalogueExtras({ movie }: { movie: LibraryMovieDetailData }) {
   )
 }
 
-function IdentifiedMovieDetail({ movieId, code }: { movieId: string; code?: string }) {
-  const detail = useDiscoverMovie(movieId, code)
-  const magnets = useDiscoverMagnets(movieId, detail.data?.code ?? code)
+function IdentifiedMovieDetail({
+  movieId,
+  code,
+  javdbId
+}: {
+  movieId: string
+  code?: string
+  javdbId?: string
+}) {
+  const detail = useDiscoverMovie(movieId, code, javdbId)
+  const magnets = useDiscoverMagnets(movieId, detail.data?.code ?? code, javdbId)
   useRecordMovieView(movieId)
 
   if (!detail.data && detail.isPending) return <MovieDetailSkeleton />

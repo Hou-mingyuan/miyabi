@@ -273,22 +273,6 @@ func (catalogue *fakeCatalogue) FetchMedia(_ context.Context, rawURL string) (do
 	return domain.Media{ContentType: "image/jpeg", Body: catalogue.cover}, nil
 }
 
-func (catalogue *fakeCatalogue) Tags(context.Context, domain.Zone) ([]domain.TagCategory, error) {
-	catalogue.count("tags")
-	return []domain.TagCategory{}, nil
-}
-
-func (catalogue *fakeCatalogue) ResolveMovieID(_ context.Context, code string) (string, error) {
-	catalogue.count("resolve")
-	id, ok := catalogue.ids[code]
-	if !ok {
-		return "", fmt.Errorf("catalogue number %s was not found on JavDB", code)
-	}
-	return id, nil
-}
-
-func (catalogue *fakeCatalogue) Route() (javdb.RouteStatus, bool) { return javdb.RouteStatus{}, false }
-
 func fixtureJPEG(t testing.TB, width, height int) []byte {
 	t.Helper()
 	var body bytes.Buffer
@@ -550,7 +534,7 @@ func TestPipelineScansScrapesAndWritesSidecarsEndToEnd(t *testing.T) {
 	}
 }
 
-func TestPipelineUsesNFOCodeButScrapesCatalogueMetadata(t *testing.T) {
+func TestPipelineScrapesCatalogueMetadataWithoutCloudNFORead(t *testing.T) {
 	fixture := newPipelineFixture(t)
 	ctx := t.Context()
 	fixture.addCatalogueMovie(fixtureDetail())
@@ -593,8 +577,8 @@ func TestPipelineUsesNFOCodeButScrapesCatalogueMetadata(t *testing.T) {
 		t.Fatalf("movie from NFO = %+v actors %d", record, len(record.Edges.Actors))
 	}
 
-	if len(fixture.drive.reads) != 1 || fixture.drive.reads[0] != "pc-104" {
-		t.Fatalf("only the scan should read the NFO; reads = %v", fixture.drive.reads)
+	if len(fixture.drive.reads) != 0 {
+		t.Fatalf("cloud scan must not read NFO contents; reads = %v", fixture.drive.reads)
 	}
 	calls := maps.Clone(fixture.catalogue.calls)
 	doc.Title = "Edited remote title"
@@ -608,8 +592,8 @@ func TestPipelineUsesNFOCodeButScrapesCatalogueMetadata(t *testing.T) {
 		t.Fatal(err)
 	}
 	fixture.runQueue(t)
-	if !maps.Equal(fixture.catalogue.calls, calls) || len(fixture.drive.reads) != 1 {
-		t.Fatalf("rescan of unchanged video caused redundant scraping or NFO read: calls=%v reads=%v", fixture.catalogue.calls, fixture.drive.reads)
+	if !maps.Equal(fixture.catalogue.calls, calls) || len(fixture.drive.reads) != 0 {
+		t.Fatalf("rescan caused redundant scraping or NFO read: calls=%v reads=%v", fixture.catalogue.calls, fixture.drive.reads)
 	}
 }
 
@@ -678,10 +662,10 @@ func TestPipelineRemovesMovieWhenDeletedFrom115(t *testing.T) {
 		t.Fatalf("initial movie states = %+v", states)
 	}
 
-	// 2. User deletes the file directly from 115
+	// 2. User deletes the movie folder directly from 115
 	fixture.drive.mu.Lock()
+	delete(fixture.drive.dirs, "11")
 	delete(fixture.drive.files, "101")
-	delete(fixture.drive.contents, "101")
 	fixture.drive.mu.Unlock()
 
 	// 3. User clicks "Scan Media Library"

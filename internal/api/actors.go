@@ -17,7 +17,7 @@ type ActorManager interface {
 	Catalog(context.Context, actors.CatalogFilter) (actors.Page, error)
 	Detail(context.Context, int) (actors.Detail, error)
 	FetchImage(context.Context, int, int) ([]byte, error)
-	FetchAvatar(context.Context, int) ([]byte, error)
+	FetchAvatar(context.Context, int, int) ([]byte, error)
 	Settings(context.Context) ([]domain.SourceToggle, error)
 	UpdateSettings(context.Context, []domain.SourceToggle) error
 	RebuildIdentities(context.Context) (int, error)
@@ -55,8 +55,9 @@ func actorSourceUpdateHandler(manager ActorManager) gin.HandlerFunc {
 func actorListHandler(manager ActorManager) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		query, ok := bindQuery[struct {
+			Query  string `form:"q"`
 			Page   int    `form:"page,default=1" binding:"min=1"`
-			Limit  int    `form:"limit,default=24" binding:"min=1,max=100"`
+			Limit  int    `form:"limit,default=40" binding:"min=1,max=100"`
 			Follow string `form:"follow" binding:"omitempty,oneof=followed unfollowed"`
 		}](c)
 		if !ok {
@@ -68,7 +69,7 @@ func actorListHandler(manager ActorManager) gin.HandlerFunc {
 			following = &value
 		}
 		result, err := manager.Catalog(c.Request.Context(), actors.CatalogFilter{
-			Query:     c.Query("q"),
+			Query:     query.Query,
 			Following: following,
 			Page:      query.Page,
 			Limit:     query.Limit,
@@ -93,20 +94,23 @@ func actorDetailHandler(manager ActorManager, library LibraryManager) gin.Handle
 		if !ok {
 			return
 		}
+		query, ok := bindQuery[struct {
+			Page  int `form:"page,default=1" binding:"min=1"`
+			Limit int `form:"limit,default=20" binding:"min=1,max=100"`
+		}](c)
+		if !ok {
+			return
+		}
 		detail, err := manager.Detail(c.Request.Context(), uri.ID)
 		if err != nil {
-			if errors.Is(err, actors.ErrNotFound) {
-				c.Error(domain.E(domain.KindNotFound, "演员不存在", nil))
-				return
-			}
 			c.Error(err)
 			return
 		}
 		films, err := library.BrowseMovies(c.Request.Context(), lib.BrowseFilter{
 			ActorNames: detail.Names,
 			Sort:       "release",
-			Page:       1,
-			Limit:      100,
+			Page:       query.Page,
+			Limit:      query.Limit,
 		})
 		if err != nil {
 			c.Error(err)
@@ -130,20 +134,41 @@ func actorImageHandler(manager ActorManager) gin.HandlerFunc {
 	}
 }
 
+var errAvatarWidth = errors.New("avatar width must be 128 or 256")
+
 func actorAvatarHandler(manager ActorManager) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		uri, ok := bindURI[actorURI](c)
 		if !ok {
 			return
 		}
-		data, err := manager.FetchAvatar(c.Request.Context(), uri.ID)
+		width, ok := avatarWidth(c.Query("w"))
+		if !ok {
+			c.Error(badRequest(errAvatarWidth))
+			return
+		}
+		data, err := manager.FetchAvatar(c.Request.Context(), uri.ID, width)
 		writeActorImage(c, data, err)
+	}
+}
+
+// avatarWidth maps the requested variant to a width; zero means the original.
+func avatarWidth(raw string) (int, bool) {
+	switch raw {
+	case "":
+		return 0, true
+	case "128":
+		return 128, true
+	case "256":
+		return 256, true
+	default:
+		return 0, false
 	}
 }
 
 func writeActorImage(c *gin.Context, data []byte, err error) {
 	if err != nil {
-		if errors.Is(err, actors.ErrNotFound) {
+		if domain.IsKind(err, domain.KindNotFound) {
 			// Cache misses briefly: the avatar lookup itself is not cached, so a
 			// no-store 404 would make every pagination retry the upstream search.
 			c.Header("Cache-Control", "private, max-age=300")
@@ -153,6 +178,5 @@ func writeActorImage(c *gin.Context, data []byte, err error) {
 		c.Error(err)
 		return
 	}
-	c.Header("Cache-Control", "private, max-age=86400")
-	c.Data(http.StatusOK, http.DetectContentType(data), data)
+	writeCachedImage(c, data, http.DetectContentType(data), 86400)
 }
