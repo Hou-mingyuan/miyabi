@@ -8,7 +8,7 @@ export type ReleaseStatus = 'unknown' | 'released' | 'upcoming'
 export const ZONES = ['censored', 'uncensored', 'fc2', 'western', 'anime'] as const
 export type Zone = (typeof ZONES)[number]
 
-export const MAIN_CATEGORIES = ['p', 'm', 'c', 's', 'i', 'v'] as const
+export const MAIN_CATEGORIES = ['p', 'z', 'k', 'm', 'c', 's', 'i', 'v'] as const
 export type MainCategory = (typeof MAIN_CATEGORIES)[number]
 
 export function isZone(value: unknown): value is Zone {
@@ -162,6 +162,32 @@ export function discoverMoviesOptions(params: BrowseMoviesParams) {
 
 export function useDiscoverMovies(params: BrowseMoviesParams) {
   return useQuery(discoverMoviesOptions(params))
+}
+
+export type JavDBSearchParams = {
+  q: string
+  page: number
+  limit?: number
+}
+
+export function useJavDBSearch(params: JavDBSearchParams) {
+  return useQuery({
+    queryKey: discoverKeys.search(params),
+    queryFn: ({ signal }) =>
+      apiGet<DiscoverMoviePage>(
+        '/api/discover/search',
+        { q: params.q, page: params.page, limit: params.limit },
+        signal
+      ),
+    enabled: params.q.length > 0,
+    // Keep the previous page while paging, but never show another keyword's
+    // empty result as placeholder data.
+    placeholderData: (previousData, previousQuery) => {
+      const previous = previousQuery?.queryKey[2] as JavDBSearchParams | undefined
+      return previous?.q === params.q ? previousData : undefined
+    },
+    staleTime: 60_000
+  })
 }
 
 export function useDiscoverTags(zone: Zone) {

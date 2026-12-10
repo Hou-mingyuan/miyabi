@@ -22,6 +22,8 @@ const (
 	FieldKind = "kind"
 	// FieldTargetID holds the string denoting the target_id field in the database.
 	FieldTargetID = "target_id"
+	// FieldWorkKey holds the string denoting the work_key field in the database.
+	FieldWorkKey = "work_key"
 	// FieldFanzaID holds the string denoting the fanza_id field in the database.
 	FieldFanzaID = "fanza_id"
 	// FieldJavdbID holds the string denoting the javdb_id field in the database.
@@ -46,6 +48,16 @@ const (
 	FieldLastCheckedAt = "last_checked_at"
 	// FieldChecks holds the string denoting the checks field in the database.
 	FieldChecks = "checks"
+	// FieldBackfillPage holds the string denoting the backfill_page field in the database.
+	FieldBackfillPage = "backfill_page"
+	// FieldBackfillDone holds the string denoting the backfill_done field in the database.
+	FieldBackfillDone = "backfill_done"
+	// FieldJavdbBackfillPage holds the string denoting the javdb_backfill_page field in the database.
+	FieldJavdbBackfillPage = "javdb_backfill_page"
+	// FieldJavdbBackfillDone holds the string denoting the javdb_backfill_done field in the database.
+	FieldJavdbBackfillDone = "javdb_backfill_done"
+	// FieldJavdbResolved holds the string denoting the javdb_resolved field in the database.
+	FieldJavdbResolved = "javdb_resolved"
 	// FieldError holds the string denoting the error field in the database.
 	FieldError = "error"
 	// Table holds the table name of the subscription in the database.
@@ -59,6 +71,7 @@ var Columns = []string{
 	FieldUpdatedAt,
 	FieldKind,
 	FieldTargetID,
+	FieldWorkKey,
 	FieldFanzaID,
 	FieldJavdbID,
 	FieldCode,
@@ -71,6 +84,11 @@ var Columns = []string{
 	FieldNextCheckAt,
 	FieldLastCheckedAt,
 	FieldChecks,
+	FieldBackfillPage,
+	FieldBackfillDone,
+	FieldJavdbBackfillPage,
+	FieldJavdbBackfillDone,
+	FieldJavdbResolved,
 	FieldError,
 }
 
@@ -111,6 +129,20 @@ var (
 	DefaultChecks int
 	// ChecksValidator is a validator for the "checks" field. It is called by the builders before save.
 	ChecksValidator func(int) error
+	// DefaultBackfillPage holds the default value on creation for the "backfill_page" field.
+	DefaultBackfillPage int
+	// BackfillPageValidator is a validator for the "backfill_page" field. It is called by the builders before save.
+	BackfillPageValidator func(int) error
+	// DefaultBackfillDone holds the default value on creation for the "backfill_done" field.
+	DefaultBackfillDone bool
+	// DefaultJavdbBackfillPage holds the default value on creation for the "javdb_backfill_page" field.
+	DefaultJavdbBackfillPage int
+	// JavdbBackfillPageValidator is a validator for the "javdb_backfill_page" field. It is called by the builders before save.
+	JavdbBackfillPageValidator func(int) error
+	// DefaultJavdbBackfillDone holds the default value on creation for the "javdb_backfill_done" field.
+	DefaultJavdbBackfillDone bool
+	// DefaultJavdbResolved holds the default value on creation for the "javdb_resolved" field.
+	DefaultJavdbResolved bool
 )
 
 // Kind defines the type for the "kind" enum field.
@@ -196,6 +228,11 @@ func ByTargetID(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldTargetID, opts...).ToFunc()
 }
 
+// ByWorkKey orders the results by the work_key field.
+func ByWorkKey(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldWorkKey, opts...).ToFunc()
+}
+
 // ByFanzaID orders the results by the fanza_id field.
 func ByFanzaID(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldFanzaID, opts...).ToFunc()
@@ -254,6 +291,31 @@ func ByLastCheckedAt(opts ...sql.OrderTermOption) OrderOption {
 // ByChecks orders the results by the checks field.
 func ByChecks(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldChecks, opts...).ToFunc()
+}
+
+// ByBackfillPage orders the results by the backfill_page field.
+func ByBackfillPage(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldBackfillPage, opts...).ToFunc()
+}
+
+// ByBackfillDone orders the results by the backfill_done field.
+func ByBackfillDone(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldBackfillDone, opts...).ToFunc()
+}
+
+// ByJavdbBackfillPage orders the results by the javdb_backfill_page field.
+func ByJavdbBackfillPage(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldJavdbBackfillPage, opts...).ToFunc()
+}
+
+// ByJavdbBackfillDone orders the results by the javdb_backfill_done field.
+func ByJavdbBackfillDone(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldJavdbBackfillDone, opts...).ToFunc()
+}
+
+// ByJavdbResolved orders the results by the javdb_resolved field.
+func ByJavdbResolved(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldJavdbResolved, opts...).ToFunc()
 }
 
 // ByError orders the results by the error field.

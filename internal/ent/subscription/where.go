@@ -69,6 +69,11 @@ func TargetID(v string) predicate.Subscription {
 	return predicate.Subscription(sql.FieldEQ(FieldTargetID, v))
 }
 
+// WorkKey applies equality check predicate on the "work_key" field. It's identical to WorkKeyEQ.
+func WorkKey(v string) predicate.Subscription {
+	return predicate.Subscription(sql.FieldEQ(FieldWorkKey, v))
+}
+
 // FanzaID applies equality check predicate on the "fanza_id" field. It's identical to FanzaIDEQ.
 func FanzaID(v string) predicate.Subscription {
 	return predicate.Subscription(sql.FieldEQ(FieldFanzaID, v))
@@ -122,6 +127,31 @@ func LastCheckedAt(v time.Time) predicate.Subscription {
 // Checks applies equality check predicate on the "checks" field. It's identical to ChecksEQ.
 func Checks(v int) predicate.Subscription {
 	return predicate.Subscription(sql.FieldEQ(FieldChecks, v))
+}
+
+// BackfillPage applies equality check predicate on the "backfill_page" field. It's identical to BackfillPageEQ.
+func BackfillPage(v int) predicate.Subscription {
+	return predicate.Subscription(sql.FieldEQ(FieldBackfillPage, v))
+}
+
+// BackfillDone applies equality check predicate on the "backfill_done" field. It's identical to BackfillDoneEQ.
+func BackfillDone(v bool) predicate.Subscription {
+	return predicate.Subscription(sql.FieldEQ(FieldBackfillDone, v))
+}
+
+// JavdbBackfillPage applies equality check predicate on the "javdb_backfill_page" field. It's identical to JavdbBackfillPageEQ.
+func JavdbBackfillPage(v int) predicate.Subscription {
+	return predicate.Subscription(sql.FieldEQ(FieldJavdbBackfillPage, v))
+}
+
+// JavdbBackfillDone applies equality check predicate on the "javdb_backfill_done" field. It's identical to JavdbBackfillDoneEQ.
+func JavdbBackfillDone(v bool) predicate.Subscription {
+	return predicate.Subscription(sql.FieldEQ(FieldJavdbBackfillDone, v))
+}
+
+// JavdbResolved applies equality check predicate on the "javdb_resolved" field. It's identical to JavdbResolvedEQ.
+func JavdbResolved(v bool) predicate.Subscription {
+	return predicate.Subscription(sql.FieldEQ(FieldJavdbResolved, v))
 }
 
 // Error applies equality check predicate on the "error" field. It's identical to ErrorEQ.
@@ -292,6 +322,81 @@ func TargetIDEqualFold(v string) predicate.Subscription {
 // TargetIDContainsFold applies the ContainsFold predicate on the "target_id" field.
 func TargetIDContainsFold(v string) predicate.Subscription {
 	return predicate.Subscription(sql.FieldContainsFold(FieldTargetID, v))
+}
+
+// WorkKeyEQ applies the EQ predicate on the "work_key" field.
+func WorkKeyEQ(v string) predicate.Subscription {
+	return predicate.Subscription(sql.FieldEQ(FieldWorkKey, v))
+}
+
+// WorkKeyNEQ applies the NEQ predicate on the "work_key" field.
+func WorkKeyNEQ(v string) predicate.Subscription {
+	return predicate.Subscription(sql.FieldNEQ(FieldWorkKey, v))
+}
+
+// WorkKeyIn applies the In predicate on the "work_key" field.
+func WorkKeyIn(vs ...string) predicate.Subscription {
+	return predicate.Subscription(sql.FieldIn(FieldWorkKey, vs...))
+}
+
+// WorkKeyNotIn applies the NotIn predicate on the "work_key" field.
+func WorkKeyNotIn(vs ...string) predicate.Subscription {
+	return predicate.Subscription(sql.FieldNotIn(FieldWorkKey, vs...))
+}
+
+// WorkKeyGT applies the GT predicate on the "work_key" field.
+func WorkKeyGT(v string) predicate.Subscription {
+	return predicate.Subscription(sql.FieldGT(FieldWorkKey, v))
+}
+
+// WorkKeyGTE applies the GTE predicate on the "work_key" field.
+func WorkKeyGTE(v string) predicate.Subscription {
+	return predicate.Subscription(sql.FieldGTE(FieldWorkKey, v))
+}
+
+// WorkKeyLT applies the LT predicate on the "work_key" field.
+func WorkKeyLT(v string) predicate.Subscription {
+	return predicate.Subscription(sql.FieldLT(FieldWorkKey, v))
+}
+
+// WorkKeyLTE applies the LTE predicate on the "work_key" field.
+func WorkKeyLTE(v string) predicate.Subscription {
+	return predicate.Subscription(sql.FieldLTE(FieldWorkKey, v))
+}
+
+// WorkKeyContains applies the Contains predicate on the "work_key" field.
+func WorkKeyContains(v string) predicate.Subscription {
+	return predicate.Subscription(sql.FieldContains(FieldWorkKey, v))
+}
+
+// WorkKeyHasPrefix applies the HasPrefix predicate on the "work_key" field.
+func WorkKeyHasPrefix(v string) predicate.Subscription {
+	return predicate.Subscription(sql.FieldHasPrefix(FieldWorkKey, v))
+}
+
+// WorkKeyHasSuffix applies the HasSuffix predicate on the "work_key" field.
+func WorkKeyHasSuffix(v string) predicate.Subscription {
+	return predicate.Subscription(sql.FieldHasSuffix(FieldWorkKey, v))
+}
+
+// WorkKeyIsNil applies the IsNil predicate on the "work_key" field.
+func WorkKeyIsNil() predicate.Subscription {
+	return predicate.Subscription(sql.FieldIsNull(FieldWorkKey))
+}
+
+// WorkKeyNotNil applies the NotNil predicate on the "work_key" field.
+func WorkKeyNotNil() predicate.Subscription {
+	return predicate.Subscription(sql.FieldNotNull(FieldWorkKey))
+}
+
+// WorkKeyEqualFold applies the EqualFold predicate on the "work_key" field.
+func WorkKeyEqualFold(v string) predicate.Subscription {
+	return predicate.Subscription(sql.FieldEqualFold(FieldWorkKey, v))
+}
+
+// WorkKeyContainsFold applies the ContainsFold predicate on the "work_key" field.
+func WorkKeyContainsFold(v string) predicate.Subscription {
+	return predicate.Subscription(sql.FieldContainsFold(FieldWorkKey, v))
 }
 
 // FanzaIDEQ applies the EQ predicate on the "fanza_id" field.
@@ -957,6 +1062,116 @@ func ChecksLT(v int) predicate.Subscription {
 // ChecksLTE applies the LTE predicate on the "checks" field.
 func ChecksLTE(v int) predicate.Subscription {
 	return predicate.Subscription(sql.FieldLTE(FieldChecks, v))
+}
+
+// BackfillPageEQ applies the EQ predicate on the "backfill_page" field.
+func BackfillPageEQ(v int) predicate.Subscription {
+	return predicate.Subscription(sql.FieldEQ(FieldBackfillPage, v))
+}
+
+// BackfillPageNEQ applies the NEQ predicate on the "backfill_page" field.
+func BackfillPageNEQ(v int) predicate.Subscription {
+	return predicate.Subscription(sql.FieldNEQ(FieldBackfillPage, v))
+}
+
+// BackfillPageIn applies the In predicate on the "backfill_page" field.
+func BackfillPageIn(vs ...int) predicate.Subscription {
+	return predicate.Subscription(sql.FieldIn(FieldBackfillPage, vs...))
+}
+
+// BackfillPageNotIn applies the NotIn predicate on the "backfill_page" field.
+func BackfillPageNotIn(vs ...int) predicate.Subscription {
+	return predicate.Subscription(sql.FieldNotIn(FieldBackfillPage, vs...))
+}
+
+// BackfillPageGT applies the GT predicate on the "backfill_page" field.
+func BackfillPageGT(v int) predicate.Subscription {
+	return predicate.Subscription(sql.FieldGT(FieldBackfillPage, v))
+}
+
+// BackfillPageGTE applies the GTE predicate on the "backfill_page" field.
+func BackfillPageGTE(v int) predicate.Subscription {
+	return predicate.Subscription(sql.FieldGTE(FieldBackfillPage, v))
+}
+
+// BackfillPageLT applies the LT predicate on the "backfill_page" field.
+func BackfillPageLT(v int) predicate.Subscription {
+	return predicate.Subscription(sql.FieldLT(FieldBackfillPage, v))
+}
+
+// BackfillPageLTE applies the LTE predicate on the "backfill_page" field.
+func BackfillPageLTE(v int) predicate.Subscription {
+	return predicate.Subscription(sql.FieldLTE(FieldBackfillPage, v))
+}
+
+// BackfillDoneEQ applies the EQ predicate on the "backfill_done" field.
+func BackfillDoneEQ(v bool) predicate.Subscription {
+	return predicate.Subscription(sql.FieldEQ(FieldBackfillDone, v))
+}
+
+// BackfillDoneNEQ applies the NEQ predicate on the "backfill_done" field.
+func BackfillDoneNEQ(v bool) predicate.Subscription {
+	return predicate.Subscription(sql.FieldNEQ(FieldBackfillDone, v))
+}
+
+// JavdbBackfillPageEQ applies the EQ predicate on the "javdb_backfill_page" field.
+func JavdbBackfillPageEQ(v int) predicate.Subscription {
+	return predicate.Subscription(sql.FieldEQ(FieldJavdbBackfillPage, v))
+}
+
+// JavdbBackfillPageNEQ applies the NEQ predicate on the "javdb_backfill_page" field.
+func JavdbBackfillPageNEQ(v int) predicate.Subscription {
+	return predicate.Subscription(sql.FieldNEQ(FieldJavdbBackfillPage, v))
+}
+
+// JavdbBackfillPageIn applies the In predicate on the "javdb_backfill_page" field.
+func JavdbBackfillPageIn(vs ...int) predicate.Subscription {
+	return predicate.Subscription(sql.FieldIn(FieldJavdbBackfillPage, vs...))
+}
+
+// JavdbBackfillPageNotIn applies the NotIn predicate on the "javdb_backfill_page" field.
+func JavdbBackfillPageNotIn(vs ...int) predicate.Subscription {
+	return predicate.Subscription(sql.FieldNotIn(FieldJavdbBackfillPage, vs...))
+}
+
+// JavdbBackfillPageGT applies the GT predicate on the "javdb_backfill_page" field.
+func JavdbBackfillPageGT(v int) predicate.Subscription {
+	return predicate.Subscription(sql.FieldGT(FieldJavdbBackfillPage, v))
+}
+
+// JavdbBackfillPageGTE applies the GTE predicate on the "javdb_backfill_page" field.
+func JavdbBackfillPageGTE(v int) predicate.Subscription {
+	return predicate.Subscription(sql.FieldGTE(FieldJavdbBackfillPage, v))
+}
+
+// JavdbBackfillPageLT applies the LT predicate on the "javdb_backfill_page" field.
+func JavdbBackfillPageLT(v int) predicate.Subscription {
+	return predicate.Subscription(sql.FieldLT(FieldJavdbBackfillPage, v))
+}
+
+// JavdbBackfillPageLTE applies the LTE predicate on the "javdb_backfill_page" field.
+func JavdbBackfillPageLTE(v int) predicate.Subscription {
+	return predicate.Subscription(sql.FieldLTE(FieldJavdbBackfillPage, v))
+}
+
+// JavdbBackfillDoneEQ applies the EQ predicate on the "javdb_backfill_done" field.
+func JavdbBackfillDoneEQ(v bool) predicate.Subscription {
+	return predicate.Subscription(sql.FieldEQ(FieldJavdbBackfillDone, v))
+}
+
+// JavdbBackfillDoneNEQ applies the NEQ predicate on the "javdb_backfill_done" field.
+func JavdbBackfillDoneNEQ(v bool) predicate.Subscription {
+	return predicate.Subscription(sql.FieldNEQ(FieldJavdbBackfillDone, v))
+}
+
+// JavdbResolvedEQ applies the EQ predicate on the "javdb_resolved" field.
+func JavdbResolvedEQ(v bool) predicate.Subscription {
+	return predicate.Subscription(sql.FieldEQ(FieldJavdbResolved, v))
+}
+
+// JavdbResolvedNEQ applies the NEQ predicate on the "javdb_resolved" field.
+func JavdbResolvedNEQ(v bool) predicate.Subscription {
+	return predicate.Subscription(sql.FieldNEQ(FieldJavdbResolved, v))
 }
 
 // ErrorEQ applies the EQ predicate on the "error" field.

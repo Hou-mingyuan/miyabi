@@ -25,6 +25,8 @@ type Subscription struct {
 	Kind subscription.Kind `json:"kind,omitempty"`
 	// TargetID holds the value of the "target_id" field.
 	TargetID string `json:"target_id,omitempty"`
+	// WorkKey holds the value of the "work_key" field.
+	WorkKey *string `json:"work_key,omitempty"`
 	// FanzaID holds the value of the "fanza_id" field.
 	FanzaID string `json:"fanza_id,omitempty"`
 	// JavdbID holds the value of the "javdb_id" field.
@@ -49,6 +51,16 @@ type Subscription struct {
 	LastCheckedAt *time.Time `json:"last_checked_at,omitempty"`
 	// Checks holds the value of the "checks" field.
 	Checks int `json:"checks,omitempty"`
+	// BackfillPage holds the value of the "backfill_page" field.
+	BackfillPage int `json:"backfill_page,omitempty"`
+	// BackfillDone holds the value of the "backfill_done" field.
+	BackfillDone bool `json:"backfill_done,omitempty"`
+	// JavdbBackfillPage holds the value of the "javdb_backfill_page" field.
+	JavdbBackfillPage int `json:"javdb_backfill_page,omitempty"`
+	// JavdbBackfillDone holds the value of the "javdb_backfill_done" field.
+	JavdbBackfillDone bool `json:"javdb_backfill_done,omitempty"`
+	// JavdbResolved holds the value of the "javdb_resolved" field.
+	JavdbResolved bool `json:"javdb_resolved,omitempty"`
 	// Error holds the value of the "error" field.
 	Error        *string `json:"error,omitempty"`
 	selectValues sql.SelectValues
@@ -59,9 +71,11 @@ func (*Subscription) scanValues(columns []string) ([]any, error) {
 	values := make([]any, len(columns))
 	for i := range columns {
 		switch columns[i] {
-		case subscription.FieldID, subscription.FieldOriginID, subscription.FieldChecks:
+		case subscription.FieldBackfillDone, subscription.FieldJavdbBackfillDone, subscription.FieldJavdbResolved:
+			values[i] = new(sql.NullBool)
+		case subscription.FieldID, subscription.FieldOriginID, subscription.FieldChecks, subscription.FieldBackfillPage, subscription.FieldJavdbBackfillPage:
 			values[i] = new(sql.NullInt64)
-		case subscription.FieldKind, subscription.FieldTargetID, subscription.FieldFanzaID, subscription.FieldJavdbID, subscription.FieldCode, subscription.FieldTitle, subscription.FieldCover, subscription.FieldReleaseDate, subscription.FieldStatus, subscription.FieldCursor, subscription.FieldError:
+		case subscription.FieldKind, subscription.FieldTargetID, subscription.FieldWorkKey, subscription.FieldFanzaID, subscription.FieldJavdbID, subscription.FieldCode, subscription.FieldTitle, subscription.FieldCover, subscription.FieldReleaseDate, subscription.FieldStatus, subscription.FieldCursor, subscription.FieldError:
 			values[i] = new(sql.NullString)
 		case subscription.FieldCreatedAt, subscription.FieldUpdatedAt, subscription.FieldNextCheckAt, subscription.FieldLastCheckedAt:
 			values[i] = new(sql.NullTime)
@@ -109,6 +123,13 @@ func (_m *Subscription) assignValues(columns []string, values []any) error {
 				return fmt.Errorf("unexpected type %T for field target_id", values[i])
 			} else if value.Valid {
 				_m.TargetID = value.String
+			}
+		case subscription.FieldWorkKey:
+			if value, ok := values[i].(*sql.NullString); !ok {
+				return fmt.Errorf("unexpected type %T for field work_key", values[i])
+			} else if value.Valid {
+				_m.WorkKey = new(string)
+				*_m.WorkKey = value.String
 			}
 		case subscription.FieldFanzaID:
 			if value, ok := values[i].(*sql.NullString); !ok {
@@ -185,6 +206,36 @@ func (_m *Subscription) assignValues(columns []string, values []any) error {
 			} else if value.Valid {
 				_m.Checks = int(value.Int64)
 			}
+		case subscription.FieldBackfillPage:
+			if value, ok := values[i].(*sql.NullInt64); !ok {
+				return fmt.Errorf("unexpected type %T for field backfill_page", values[i])
+			} else if value.Valid {
+				_m.BackfillPage = int(value.Int64)
+			}
+		case subscription.FieldBackfillDone:
+			if value, ok := values[i].(*sql.NullBool); !ok {
+				return fmt.Errorf("unexpected type %T for field backfill_done", values[i])
+			} else if value.Valid {
+				_m.BackfillDone = value.Bool
+			}
+		case subscription.FieldJavdbBackfillPage:
+			if value, ok := values[i].(*sql.NullInt64); !ok {
+				return fmt.Errorf("unexpected type %T for field javdb_backfill_page", values[i])
+			} else if value.Valid {
+				_m.JavdbBackfillPage = int(value.Int64)
+			}
+		case subscription.FieldJavdbBackfillDone:
+			if value, ok := values[i].(*sql.NullBool); !ok {
+				return fmt.Errorf("unexpected type %T for field javdb_backfill_done", values[i])
+			} else if value.Valid {
+				_m.JavdbBackfillDone = value.Bool
+			}
+		case subscription.FieldJavdbResolved:
+			if value, ok := values[i].(*sql.NullBool); !ok {
+				return fmt.Errorf("unexpected type %T for field javdb_resolved", values[i])
+			} else if value.Valid {
+				_m.JavdbResolved = value.Bool
+			}
 		case subscription.FieldError:
 			if value, ok := values[i].(*sql.NullString); !ok {
 				return fmt.Errorf("unexpected type %T for field error", values[i])
@@ -240,6 +291,11 @@ func (_m *Subscription) String() string {
 	builder.WriteString("target_id=")
 	builder.WriteString(_m.TargetID)
 	builder.WriteString(", ")
+	if v := _m.WorkKey; v != nil {
+		builder.WriteString("work_key=")
+		builder.WriteString(*v)
+	}
+	builder.WriteString(", ")
 	builder.WriteString("fanza_id=")
 	builder.WriteString(_m.FanzaID)
 	builder.WriteString(", ")
@@ -281,6 +337,21 @@ func (_m *Subscription) String() string {
 	builder.WriteString(", ")
 	builder.WriteString("checks=")
 	builder.WriteString(fmt.Sprintf("%v", _m.Checks))
+	builder.WriteString(", ")
+	builder.WriteString("backfill_page=")
+	builder.WriteString(fmt.Sprintf("%v", _m.BackfillPage))
+	builder.WriteString(", ")
+	builder.WriteString("backfill_done=")
+	builder.WriteString(fmt.Sprintf("%v", _m.BackfillDone))
+	builder.WriteString(", ")
+	builder.WriteString("javdb_backfill_page=")
+	builder.WriteString(fmt.Sprintf("%v", _m.JavdbBackfillPage))
+	builder.WriteString(", ")
+	builder.WriteString("javdb_backfill_done=")
+	builder.WriteString(fmt.Sprintf("%v", _m.JavdbBackfillDone))
+	builder.WriteString(", ")
+	builder.WriteString("javdb_resolved=")
+	builder.WriteString(fmt.Sprintf("%v", _m.JavdbResolved))
 	builder.WriteString(", ")
 	if v := _m.Error; v != nil {
 		builder.WriteString("error=")

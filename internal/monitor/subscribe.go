@@ -5,35 +5,113 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/ppxb/miyabi/internal/codeid"
 	"github.com/ppxb/miyabi/internal/domain"
 	"github.com/ppxb/miyabi/internal/ent"
+	"github.com/ppxb/miyabi/internal/ent/actorwork"
 	"github.com/ppxb/miyabi/internal/ent/subscription"
 )
 
 type AddMovieOptions struct {
 	// OriginID marks a subscription spawned by an actor subscription.
 	OriginID *int
+	// Source is the listing that produced the work. FANZA data replaces a
+	// JavDB row for the same work; JavDB never overwrites FANZA data.
+	Source string
 }
 
 // addMovie records a new work found by an actor check. Movies are never
-// subscribed directly; an existing subscription is left untouched.
+// subscribed directly; an existing subscription is left untouched unless the
+// new listing comes from FANZA and the stored row came from JavDB. Works are
+// deduplicated by their normalized catalogue number, so FANZA and JavDB
+// listings of the same work share one row.
 func (service *Service) addMovie(ctx context.Context, summary domain.MovieSummary, opts AddMovieOptions) (Item, error) {
-	if item, found, err := service.existingMovie(ctx, summary.ID); err != nil || found {
-		return item, err
+	workKey := codeid.Normalize(summary.Code)
+	existing, found, err := service.existingMovie(ctx, summary.ID, workKey)
+	if err != nil {
+		return Item{}, err
+	}
+	if found {
+		if opts.Source == "fanza" && workKey != "" && !isFanzaRow(existing, workKey) {
+			return service.applyFanzaData(ctx, existing, summary, workKey)
+		}
+		return subscriptionItem(existing), nil
 	}
 	return service.createMovie(ctx, summary, opts)
 }
 
+// promoteFanza updates an existing JavDB row when FANZA later lists the same
+// work, including works the cursor already marked seen. It never creates a
+// row, so a work the user removed from the feed stays removed.
+func (service *Service) promoteFanza(ctx context.Context, movie domain.Movie) error {
+	workKey := codeid.Normalize(movie.Code)
+	if workKey == "" {
+		return nil
+	}
+	existing, found, err := service.existingMovie(ctx, movie.ID, workKey)
+	if err != nil || !found {
+		return err
+	}
+	if isFanzaRow(existing, workKey) {
+		return nil
+	}
+	summary := domain.MovieSummary{ID: movie.ID, Code: movie.Code, Title: movie.Title, Cover: movie.Cover, ReleaseDate: movie.ReleaseDate}
+	_, err = service.applyFanzaData(ctx, existing, summary, workKey)
+	return err
+}
+
+func (service *Service) applyFanzaData(ctx context.Context, existing *ent.Subscription, summary domain.MovieSummary, workKey string) (Item, error) {
+	// A very old row may still hold the FANZA target id without a work key;
+	// keep its id in that case rather than failing the unique index.
+	targetTaken, err := service.database.Subscription.Query().
+		Where(subscription.KindEQ(subscription.KindMovie), subscription.TargetIDEQ(summary.ID), subscription.IDNEQ(existing.ID)).
+		Exist(ctx)
+	if err != nil {
+		return Item{}, fmt.Errorf("check FANZA target id for work %s: %w", workKey, err)
+	}
+	// Prefer FANZA's fields but never replace known data with an empty value.
+	update := existing.Update()
+	if summary.Code != "" {
+		update = update.SetCode(summary.Code)
+	}
+	if summary.Title != "" {
+		update = update.SetTitle(summary.Title)
+	}
+	if summary.Cover != "" {
+		update = update.SetCover(summary.Cover)
+	}
+	if summary.ReleaseDate != "" {
+		update = update.SetReleaseDate(summary.ReleaseDate)
+	}
+	if !targetTaken && summary.ID != "" {
+		update = update.SetTargetID(summary.ID)
+	}
+	updated, err := update.Save(ctx)
+	if err != nil {
+		return Item{}, fmt.Errorf("prefer FANZA data for work %s: %w", workKey, err)
+	}
+	return subscriptionItem(updated), nil
+}
+
+func isFanzaRow(record *ent.Subscription, workKey string) bool {
+	return codeid.Normalize(record.TargetID) == workKey
+}
+
 func (service *Service) createMovie(ctx context.Context, summary domain.MovieSummary, opts AddMovieOptions) (Item, error) {
-	record, err := service.database.Subscription.Create().
+	workKey := codeid.Normalize(summary.Code)
+	create := service.database.Subscription.Create().
 		SetKind(subscription.KindMovie).SetTargetID(summary.ID).SetCode(summary.Code).
 		SetTitle(summary.Title).SetCover(summary.Cover).SetReleaseDate(summary.ReleaseDate).
-		SetNillableOriginID(opts.OriginID).Save(ctx)
+		SetNillableOriginID(opts.OriginID)
+	if workKey != "" {
+		create.SetWorkKey(workKey)
+	}
+	record, err := create.Save(ctx)
 	if err != nil {
 		if ent.IsConstraintError(err) {
 			// Lost a race with a concurrent add; query the existing row once.
-			if item, found, findErr := service.existingMovie(ctx, summary.ID); findErr == nil && found {
-				return item, nil
+			if existing, found, findErr := service.existingMovie(ctx, summary.ID, workKey); findErr == nil && found {
+				return subscriptionItem(existing), nil
 			}
 		}
 		return Item{}, fmt.Errorf("create movie subscription: %w", err)
@@ -42,17 +120,30 @@ func (service *Service) createMovie(ctx context.Context, summary domain.MovieSum
 	return subscriptionItem(record), nil
 }
 
-// existingMovie finds the subscription already recorded for a movie.
-func (service *Service) existingMovie(ctx context.Context, movieID string) (Item, bool, error) {
+// existingMovie finds the subscription already recorded for a work. The work
+// key is the cross-source identity; a missing key, or a key that no row holds
+// yet, falls back to the source id so rows migrated without a key are reused.
+func (service *Service) existingMovie(ctx context.Context, movieID, workKey string) (*ent.Subscription, bool, error) {
+	if workKey != "" {
+		existing, err := service.database.Subscription.Query().
+			Where(subscription.KindEQ(subscription.KindMovie), subscription.WorkKeyEQ(workKey)).
+			Only(ctx)
+		if err == nil {
+			return existing, true, nil
+		}
+		if !ent.IsNotFound(err) {
+			return nil, false, fmt.Errorf("find subscription: %w", err)
+		}
+	}
 	existing, err := service.database.Subscription.Query().
 		Where(subscription.KindEQ(subscription.KindMovie), subscription.TargetIDEQ(movieID)).Only(ctx)
 	if ent.IsNotFound(err) {
-		return Item{}, false, nil
+		return nil, false, nil
 	}
 	if err != nil {
-		return Item{}, false, fmt.Errorf("find subscription: %w", err)
+		return nil, false, fmt.Errorf("find subscription: %w", err)
 	}
-	return subscriptionItem(existing), true, nil
+	return existing, true, nil
 }
 
 type UpdateOptions struct {
@@ -95,7 +186,8 @@ func (service *Service) Update(ctx context.Context, id int, opts UpdateOptions) 
 
 // Remove deletes a subscription; a missing ID surfaces as not found. A work is
 // recorded once under the first actor that found it, so each work of a removed
-// actor moves to another followed actor who has seen it, or is deleted.
+// actor moves to another followed actor whose cursor saw it or whose catalogue
+// index lists it, or is deleted.
 func (service *Service) Remove(ctx context.Context, id int) error {
 	if err := ent.WithTx(ctx, service.database, func(tx *ent.Tx) error {
 		works, err := tx.Subscription.Query().Where(subscription.OriginIDEQ(id)).All(ctx)
@@ -108,18 +200,59 @@ func (service *Service) Remove(ctx context.Context, id int) error {
 			if err != nil {
 				return err
 			}
-			seenBy := make(map[string]int)
+			cursorSeenBy := make(map[string]int)
+			owners := make(map[int]bool, len(others))
 			for _, other := range others {
+				owners[other.ID] = true
 				cursor, err := decodeCursor(other.Cursor)
 				if err != nil {
 					return fmt.Errorf("decode subscription %d cursor: %w", other.ID, err)
 				}
 				for _, movieID := range cursor.SeenMovieIDs {
-					seenBy[movieID] = other.ID
+					cursorSeenBy[movieID] = other.ID
+				}
+			}
+			// The catalogue index knows which actors list each work, so it
+			// covers backfilled works and both sources. Works with a normalized
+			// code are keyed by it; rows migrated before the key existed, and
+			// works without a code, keep the source id.
+			indexKey := func(work *ent.Subscription) string {
+				if work.WorkKey != nil && *work.WorkKey != "" {
+					return *work.WorkKey
+				}
+				return work.TargetID
+			}
+			var workKeys []string
+			seenKey := make(map[string]bool, len(works))
+			for _, work := range works {
+				key := indexKey(work)
+				if key != "" && !seenKey[key] {
+					seenKey[key] = true
+					workKeys = append(workKeys, key)
+				}
+			}
+			indexedByKey := make(map[string]int)
+			if len(workKeys) > 0 {
+				indexed, err := tx.ActorWork.Query().
+					Where(actorwork.ActorSubscriptionIDNEQ(id), actorwork.MovieTargetIDIn(workKeys...)).
+					All(ctx)
+				if err != nil {
+					return fmt.Errorf("query actor work owners: %w", err)
+				}
+				for _, row := range indexed {
+					if owners[row.ActorSubscriptionID] {
+						indexedByKey[row.MovieTargetID] = row.ActorSubscriptionID
+					}
 				}
 			}
 			for _, work := range works {
-				if owner, ok := seenBy[work.TargetID]; ok {
+				owner, ok := indexedByKey[indexKey(work)]
+				if !ok {
+					// Older rows may predate the catalogue index; their cursor
+					// entries still identify another actor that saw the work.
+					owner, ok = cursorSeenBy[work.TargetID]
+				}
+				if ok {
 					err = tx.Subscription.UpdateOneID(work.ID).SetOriginID(owner).Exec(ctx)
 				} else {
 					err = tx.Subscription.DeleteOneID(work.ID).Exec(ctx)
@@ -128,6 +261,9 @@ func (service *Service) Remove(ctx context.Context, id int) error {
 					return err
 				}
 			}
+		}
+		if _, err := tx.ActorWork.Delete().Where(actorwork.ActorSubscriptionID(id)).Exec(ctx); err != nil {
+			return err
 		}
 		return tx.Subscription.DeleteOneID(id).Exec(ctx)
 	}); err != nil {

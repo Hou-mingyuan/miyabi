@@ -20,6 +20,7 @@ import (
 const (
 	javdbDeviceSetting  = "javdb.device_uuid"
 	javdbAccountSetting = javdb.AccountSettingKey
+	javdbSessionSetting = "javdb.session"
 )
 
 // Service combines JavDB catalogue data with Miyabi's local library and workflow state.
@@ -45,6 +46,8 @@ type Service struct {
 	tags    *responseCache[[]domain.TagCategory]
 
 	// The concrete client backs the optional account settings; nil for test stubs.
+	// sessionMu serializes persisted-token writes against logins and 401 clears.
+	sessionMu    sync.Mutex
 	accountMu    sync.RWMutex
 	javdbAccount *javdb.Client
 	javdbConfig  javdb.Config
@@ -96,6 +99,10 @@ func New(
 	service := newService(db, client, supplement, local, sukebei, magnetSources...)
 	service.javdbAccount = client
 	service.javdbConfig = account
+	client.SetSessionInvalidator(service.invalidateJavDBSession)
+	if err := service.restoreJavDBSession(ctx, account, client); err != nil {
+		return nil, err
+	}
 	if err := service.restoreMagnetSettings(ctx); err != nil {
 		return nil, err
 	}
@@ -123,6 +130,10 @@ func NewWithClients(
 	if accountClient, ok := primary.(*javdb.Client); ok {
 		accountClient.SetCredentials(account.Username, account.Password)
 		service.javdbAccount = accountClient
+		accountClient.SetSessionInvalidator(service.invalidateJavDBSession)
+		if err := service.restoreJavDBSession(ctx, account, accountClient); err != nil {
+			return nil, err
+		}
 	}
 	if err := service.restoreMagnetSettings(ctx); err != nil {
 		return nil, err
@@ -205,6 +216,22 @@ func (service *Service) Browse(
 		return nil, fmt.Errorf("browse JavDB: %w", err)
 	}
 	return projectMovies(ctx, movies), nil
+}
+
+// SearchPage returns one account-gated JavDB search page. Like BrowsePage, the
+// upstream response has no total or next-page flag, so a full page reports
+// has_more.
+func (service *Service) SearchPage(ctx context.Context, keyword string, options domain.SearchOptions) (MoviePage, error) {
+	key := fmt.Sprintf("search:%s:%#v", keyword, options)
+	movies, err := service.lists.get(ctx, key, func(ctx context.Context) ([]domain.Movie, time.Duration, error) {
+		movies, err := service.javdb.Search(ctx, keyword, options)
+		return movies, 0, err
+	})
+	if err != nil {
+		return MoviePage{}, fmt.Errorf("search JavDB: %w", err)
+	}
+	projected := projectMovies(ctx, movies)
+	return MoviePage{Movies: projected, HasMore: options.Limit > 0 && len(projected) == options.Limit}, nil
 }
 
 // BrowsePage returns one browse page. The JavDB response consumed here carries

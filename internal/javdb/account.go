@@ -21,12 +21,31 @@ import (
 const AccountSettingKey = "javdb.account"
 
 // ErrLoginRequired is returned when category browsing needs an account.
-var ErrLoginRequired = domain.E(domain.KindUnauthorized, "JavDB 分类浏览需要登录，请先在「设置 → JavDB 账号」登录", nil)
+var ErrLoginRequired = domain.E(domain.KindUnauthorized, "JavDB 需要登录，请先在「设置 → JavDB 账号」登录", nil)
+
+// ErrCaptchaRequired is returned when an account is configured but a fresh
+// login is needed because the previous token is absent or expired.
+var ErrCaptchaRequired = domain.E(domain.KindUnauthorized, "JavDB 登录需要验证码，请在设置中重新登录", nil)
 
 // Config holds the optional JavDB account credentials.
 type Config struct {
 	Username string `json:"username"`
 	Password string `json:"password"`
+}
+
+// Captcha is a disposable login challenge returned by the App API.
+type Captcha struct {
+	CaptchaKey string `json:"captcha_key"`
+	Image      string `json:"image"`
+	ExpiresIn  int    `json:"expires_in"`
+}
+
+// LoginRequest carries the credentials and captcha challenge for a login attempt.
+type LoginRequest struct {
+	Username   string `json:"username"`
+	Password   string `json:"password"`
+	CaptchaKey string `json:"captcha_key"`
+	Captcha    string `json:"captcha"`
 }
 
 // Normalize trims inputs and requires both fields together.
@@ -48,8 +67,9 @@ type LoginInfo struct {
 	Username string `json:"username,omitempty"`
 }
 
-// Status reports whether a usable token is currently held in memory.
+// Status reports the saved account and whether a usable token is currently held.
 type Status struct {
+	Configured    bool `json:"configured"`
 	Authenticated bool `json:"authenticated"`
 }
 
@@ -59,12 +79,21 @@ func (c *Client) SetCredentials(username, password string) {
 	username = strings.TrimSpace(username)
 	password = strings.TrimSpace(password)
 	c.authMu.Lock()
-	if c.username != username || c.password != password {
+	changed := c.username != username || c.password != password
+	cleared := ""
+	if changed && c.token != "" {
+		cleared = c.token
+	}
+	if changed {
 		c.token = ""
 		c.tokenExpiresAt = time.Time{}
 	}
 	c.username, c.password = username, password
+	invalid := c.onSessionInvalid
 	c.authMu.Unlock()
+	if cleared != "" && invalid != nil {
+		invalid(cleared)
+	}
 }
 
 // Credentials returns the stored account.
@@ -80,6 +109,26 @@ func (c *Client) accessToken() string {
 	return c.token
 }
 
+// invalidateToken clears the cached token only when it still matches the
+// rejected token, so a concurrent successful login is not discarded.
+func (c *Client) invalidateToken(token string) {
+	if token == "" {
+		return
+	}
+	c.authMu.Lock()
+	if c.token != token {
+		c.authMu.Unlock()
+		return
+	}
+	c.token = ""
+	c.tokenExpiresAt = time.Time{}
+	invalid := c.onSessionInvalid
+	c.authMu.Unlock()
+	if invalid != nil {
+		invalid(token)
+	}
+}
+
 // TokenValid reports whether the in-memory token exists and, when its JWT has
 // an expiry claim, has not expired.
 func (c *Client) TokenValid() bool {
@@ -91,7 +140,40 @@ func (c *Client) TokenValid() bool {
 	return c.tokenExpiresAt.IsZero() || time.Now().Before(c.tokenExpiresAt)
 }
 
-// EnsureLogin logs in with the saved account when no usable token is present.
+// SessionSnapshot returns the account and bearer token together so callers can
+// persist a consistent pair. It must never be logged or exposed through API
+// responses.
+func (c *Client) SessionSnapshot() (string, string, time.Time) {
+	c.authMu.RLock()
+	defer c.authMu.RUnlock()
+	return c.username, c.token, c.tokenExpiresAt
+}
+
+// RestoreSession loads a persisted bearer token. An expired token is ignored.
+func (c *Client) RestoreSession(token string, expiresAt time.Time) {
+	if token == "" {
+		return
+	}
+	if !expiresAt.IsZero() && !time.Now().Before(expiresAt) {
+		return
+	}
+	c.authMu.Lock()
+	defer c.authMu.Unlock()
+	c.token = token
+	c.tokenExpiresAt = expiresAt
+}
+
+// SetSessionInvalidator registers a callback invoked with the rejected token
+// after JavDB clears it. It must be set once during startup.
+func (c *Client) SetSessionInvalidator(invalid func(token string)) {
+	c.authMu.Lock()
+	defer c.authMu.Unlock()
+	c.onSessionInvalid = invalid
+}
+
+// EnsureLogin reports whether a usable token is present. It never performs a
+// silent login because the current App API requires a captcha; callers that
+// need an account must complete the captcha login flow from settings first.
 func (c *Client) EnsureLogin(ctx context.Context) error {
 	if c.TokenValid() {
 		return nil
@@ -105,29 +187,37 @@ func (c *Client) EnsureLogin(ctx context.Context) error {
 	if username == "" || password == "" {
 		return ErrLoginRequired
 	}
-	_, err := c.Login(ctx, username, password)
-	return err
+	return ErrCaptchaRequired
 }
 
-// Login authenticates with the App API and stores the bearer token. Category
-// browsing then uses the authenticated endpoints; detail pages remain web pages.
-func (c *Client) Login(ctx context.Context, username, password string) (LoginInfo, error) {
-	username = strings.TrimSpace(username)
-	password = strings.TrimSpace(password)
-	if username == "" || password == "" {
-		return LoginInfo{}, domain.E(domain.KindInvalid, "请填写 JavDB 用户名和密码", nil)
+// FetchCaptcha fetches a one-time login captcha challenge from the App API.
+func (c *Client) FetchCaptcha(ctx context.Context) (Captcha, error) {
+	var data Captcha
+	if err := c.postForm(ctx, "/api/v1/auth/captcha", nil, &data); err != nil {
+		return Captcha{}, err
 	}
+	if data.CaptchaKey == "" || data.Image == "" {
+		return Captcha{}, errors.New("JavDB captcha response missing captcha_key/image")
+	}
+	return data, nil
+}
+
+// postForm posts a form to the App API login host and decodes the envelope.
+func (c *Client) postForm(ctx context.Context, path string, form url.Values, destination any) error {
 	if c.fingerprint == nil {
-		return LoginInfo{}, errors.New("JavDB web client is unavailable")
+		return errors.New("JavDB web client is unavailable")
 	}
 	if err := c.limiter.Wait(ctx); err != nil {
-		return LoginInfo{}, err
+		return err
 	}
-	form := url.Values{"username": {username}, "password": {password}}
-	endpoint := webBaseURL + "/api/v1/sessions?" + publicParams(c.deviceUUID).Encode()
-	request, err := httpclient.NewRequestWithContext(ctx, httpclient.MethodPost, endpoint, strings.NewReader(form.Encode()))
+	body := ""
+	if form != nil {
+		body = form.Encode()
+	}
+	endpoint := strings.TrimRight(webBaseURL, "/") + path + "?" + publicParams(c.deviceUUID).Encode()
+	request, err := httpclient.NewRequestWithContext(ctx, httpclient.MethodPost, endpoint, strings.NewReader(body))
 	if err != nil {
-		return LoginInfo{}, fmt.Errorf("create JavDB login request: %w", err)
+		return fmt.Errorf("create JavDB request: %w", err)
 	}
 	request.Header.Set("content-type", "application/x-www-form-urlencoded")
 	request.Header.Set("accept-language", defaultLanguage)
@@ -136,26 +226,47 @@ func (c *Client) Login(ctx context.Context, username, password string) (LoginInf
 
 	response, err := c.fingerprint.Do(request)
 	if err != nil {
-		return LoginInfo{}, &networkError{err: err}
+		return &networkError{err: err}
 	}
 	defer response.Body.Close()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		_, _ = io.CopyN(io.Discard, response.Body, 4096)
 		if response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden {
-			return LoginInfo{}, domain.E(domain.KindUnauthorized, "JavDB 登录失败，请检查用户名和密码", nil)
+			return domain.E(domain.KindUnauthorized, "JavDB 登录失败，请检查用户名和密码", nil)
 		}
-		return LoginInfo{}, &HTTPError{StatusCode: response.StatusCode}
+		return &HTTPError{StatusCode: response.StatusCode}
 	}
-	body, err := io.ReadAll(io.LimitReader(response.Body, maxResponseBodyBytes+1))
+	bodyBytes, err := io.ReadAll(io.LimitReader(response.Body, maxResponseBodyBytes+1))
 	if err != nil {
-		return LoginInfo{}, &networkError{err: fmt.Errorf("read JavDB login response: %w", err)}
+		return &networkError{err: fmt.Errorf("read JavDB response: %w", err)}
 	}
+	if int64(len(bodyBytes)) > maxResponseBodyBytes {
+		return &networkError{err: fmt.Errorf("JavDB response exceeded %d bytes limit", maxResponseBodyBytes)}
+	}
+	return decodeEnvelope(bodyBytes, destination)
+}
+
+// LoginWithCaptcha authenticates with username/password plus a captcha
+// challenge and stores the bearer token. The token expiry is read from the
+// JWT exp claim when present.
+func (c *Client) LoginWithCaptcha(ctx context.Context, username, password, captchaKey, captcha string) (LoginInfo, error) {
+	username = strings.TrimSpace(username)
+	password = strings.TrimSpace(password)
+	if username == "" || password == "" {
+		return LoginInfo{}, domain.E(domain.KindInvalid, "请填写 JavDB 用户名和密码", nil)
+	}
+	if captchaKey == "" || captcha == "" {
+		return LoginInfo{}, domain.E(domain.KindInvalid, "请输入验证码", nil)
+	}
+	form := url.Values{"username": {username}, "password": {password}}
+	form.Set("captcha_key", captchaKey)
+	form.Set("captcha", captcha)
 	var data struct {
 		Token       string          `json:"token"`
 		AccessToken string          `json:"access_token"`
 		User        json.RawMessage `json:"user"`
 	}
-	if err := decodeEnvelope(body, &data); err != nil {
+	if err := c.postForm(ctx, "/api/v1/sessions", form, &data); err != nil {
 		return LoginInfo{}, err
 	}
 	token := data.Token
@@ -172,8 +283,9 @@ func (c *Client) Login(ctx context.Context, username, password string) (LoginInf
 	return loginInfo(username, data.User), nil
 }
 
-// getJSONWithAuth ensures a configured account is logged in, then replays a
-// gated request once after a token rejection. Without credentials it keeps the
+// getJSONWithAuth sends a request with the saved account token. A token
+// rejected by JavDB is cleared and reported as needing a fresh captcha login;
+// automatic login is never attempted. Without credentials it keeps the
 // original anonymous behavior so callers can decide whether to require login.
 // authTokenKey marks requests that may carry the account bearer token.
 type authTokenKey struct{}
@@ -186,21 +298,17 @@ func (c *Client) getJSONWithAuth(ctx context.Context, path string, params url.Va
 	if err := c.EnsureLogin(ctx); err != nil && !errors.Is(err, ErrLoginRequired) {
 		return err
 	}
-	err := c.getJSON(withAuthToken(ctx, c.accessToken()), path, params, destination)
+	token := c.accessToken()
+	err := c.getJSON(withAuthToken(ctx, token), path, params, destination)
 	if err == nil || !requiresWebFallback(err) {
 		return err
 	}
+	c.invalidateToken(token)
 	username, password := c.Credentials()
 	if username == "" || password == "" {
 		return ErrLoginRequired
 	}
-	c.loginMu.Lock()
-	_, loginErr := c.Login(ctx, username, password)
-	c.loginMu.Unlock()
-	if loginErr != nil {
-		return loginErr
-	}
-	return c.getJSON(withAuthToken(ctx, c.accessToken()), path, params, destination)
+	return ErrCaptchaRequired
 }
 
 func tokenExpiry(token string) time.Time {
@@ -224,14 +332,26 @@ func tokenExpiry(token string) time.Time {
 func requiresWebFallback(err error) bool {
 	var api *APIError
 	if errors.As(err, &api) {
-		return strings.EqualFold(api.Action, "JWTVerificationError") ||
-			strings.EqualFold(api.Action, "LoginRequired")
+		return isAuthAction(api.Action)
 	}
 	var response *HTTPError
 	if errors.As(err, &response) {
 		return response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden
 	}
 	return false
+}
+
+// isAuthAction recognizes the action names JavDB uses when a bearer token is
+// missing, expired, revoked, or otherwise rejected.
+func isAuthAction(action string) bool {
+	switch strings.ToLower(strings.TrimSpace(action)) {
+	case "jwtverificationerror", "jwtexpired", "jwtinvalid",
+		"loginrequired", "unauthorized", "authrequired", "authenticationfailed",
+		"tokenexpired", "tokeninvalid", "invalidtoken":
+		return true
+	default:
+		return false
+	}
 }
 
 func loginInfo(username string, raw json.RawMessage) LoginInfo {

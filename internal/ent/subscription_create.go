@@ -70,6 +70,20 @@ func (_c *SubscriptionCreate) SetTargetID(v string) *SubscriptionCreate {
 	return _c
 }
 
+// SetWorkKey sets the "work_key" field.
+func (_c *SubscriptionCreate) SetWorkKey(v string) *SubscriptionCreate {
+	_c.mutation.SetWorkKey(v)
+	return _c
+}
+
+// SetNillableWorkKey sets the "work_key" field if the given value is not nil.
+func (_c *SubscriptionCreate) SetNillableWorkKey(v *string) *SubscriptionCreate {
+	if v != nil {
+		_c.SetWorkKey(*v)
+	}
+	return _c
+}
+
 // SetFanzaID sets the "fanza_id" field.
 func (_c *SubscriptionCreate) SetFanzaID(v string) *SubscriptionCreate {
 	_c.mutation.SetFanzaID(v)
@@ -238,6 +252,76 @@ func (_c *SubscriptionCreate) SetNillableChecks(v *int) *SubscriptionCreate {
 	return _c
 }
 
+// SetBackfillPage sets the "backfill_page" field.
+func (_c *SubscriptionCreate) SetBackfillPage(v int) *SubscriptionCreate {
+	_c.mutation.SetBackfillPage(v)
+	return _c
+}
+
+// SetNillableBackfillPage sets the "backfill_page" field if the given value is not nil.
+func (_c *SubscriptionCreate) SetNillableBackfillPage(v *int) *SubscriptionCreate {
+	if v != nil {
+		_c.SetBackfillPage(*v)
+	}
+	return _c
+}
+
+// SetBackfillDone sets the "backfill_done" field.
+func (_c *SubscriptionCreate) SetBackfillDone(v bool) *SubscriptionCreate {
+	_c.mutation.SetBackfillDone(v)
+	return _c
+}
+
+// SetNillableBackfillDone sets the "backfill_done" field if the given value is not nil.
+func (_c *SubscriptionCreate) SetNillableBackfillDone(v *bool) *SubscriptionCreate {
+	if v != nil {
+		_c.SetBackfillDone(*v)
+	}
+	return _c
+}
+
+// SetJavdbBackfillPage sets the "javdb_backfill_page" field.
+func (_c *SubscriptionCreate) SetJavdbBackfillPage(v int) *SubscriptionCreate {
+	_c.mutation.SetJavdbBackfillPage(v)
+	return _c
+}
+
+// SetNillableJavdbBackfillPage sets the "javdb_backfill_page" field if the given value is not nil.
+func (_c *SubscriptionCreate) SetNillableJavdbBackfillPage(v *int) *SubscriptionCreate {
+	if v != nil {
+		_c.SetJavdbBackfillPage(*v)
+	}
+	return _c
+}
+
+// SetJavdbBackfillDone sets the "javdb_backfill_done" field.
+func (_c *SubscriptionCreate) SetJavdbBackfillDone(v bool) *SubscriptionCreate {
+	_c.mutation.SetJavdbBackfillDone(v)
+	return _c
+}
+
+// SetNillableJavdbBackfillDone sets the "javdb_backfill_done" field if the given value is not nil.
+func (_c *SubscriptionCreate) SetNillableJavdbBackfillDone(v *bool) *SubscriptionCreate {
+	if v != nil {
+		_c.SetJavdbBackfillDone(*v)
+	}
+	return _c
+}
+
+// SetJavdbResolved sets the "javdb_resolved" field.
+func (_c *SubscriptionCreate) SetJavdbResolved(v bool) *SubscriptionCreate {
+	_c.mutation.SetJavdbResolved(v)
+	return _c
+}
+
+// SetNillableJavdbResolved sets the "javdb_resolved" field if the given value is not nil.
+func (_c *SubscriptionCreate) SetNillableJavdbResolved(v *bool) *SubscriptionCreate {
+	if v != nil {
+		_c.SetJavdbResolved(*v)
+	}
+	return _c
+}
+
 // SetError sets the "error" field.
 func (_c *SubscriptionCreate) SetError(v string) *SubscriptionCreate {
 	_c.mutation.SetError(v)
@@ -335,6 +419,26 @@ func (_c *SubscriptionCreate) defaults() {
 		v := subscription.DefaultChecks
 		_c.mutation.SetChecks(v)
 	}
+	if _, ok := _c.mutation.BackfillPage(); !ok {
+		v := subscription.DefaultBackfillPage
+		_c.mutation.SetBackfillPage(v)
+	}
+	if _, ok := _c.mutation.BackfillDone(); !ok {
+		v := subscription.DefaultBackfillDone
+		_c.mutation.SetBackfillDone(v)
+	}
+	if _, ok := _c.mutation.JavdbBackfillPage(); !ok {
+		v := subscription.DefaultJavdbBackfillPage
+		_c.mutation.SetJavdbBackfillPage(v)
+	}
+	if _, ok := _c.mutation.JavdbBackfillDone(); !ok {
+		v := subscription.DefaultJavdbBackfillDone
+		_c.mutation.SetJavdbBackfillDone(v)
+	}
+	if _, ok := _c.mutation.JavdbResolved(); !ok {
+		v := subscription.DefaultJavdbResolved
+		_c.mutation.SetJavdbResolved(v)
+	}
 }
 
 // check runs all checks and user-defined validators on the builder.
@@ -398,6 +502,31 @@ func (_c *SubscriptionCreate) check() error {
 			return &ValidationError{Name: "checks", err: fmt.Errorf(`ent: validator failed for field "Subscription.checks": %w`, err)}
 		}
 	}
+	if _, ok := _c.mutation.BackfillPage(); !ok {
+		return &ValidationError{Name: "backfill_page", err: errors.New(`ent: missing required field "Subscription.backfill_page"`)}
+	}
+	if v, ok := _c.mutation.BackfillPage(); ok {
+		if err := subscription.BackfillPageValidator(v); err != nil {
+			return &ValidationError{Name: "backfill_page", err: fmt.Errorf(`ent: validator failed for field "Subscription.backfill_page": %w`, err)}
+		}
+	}
+	if _, ok := _c.mutation.BackfillDone(); !ok {
+		return &ValidationError{Name: "backfill_done", err: errors.New(`ent: missing required field "Subscription.backfill_done"`)}
+	}
+	if _, ok := _c.mutation.JavdbBackfillPage(); !ok {
+		return &ValidationError{Name: "javdb_backfill_page", err: errors.New(`ent: missing required field "Subscription.javdb_backfill_page"`)}
+	}
+	if v, ok := _c.mutation.JavdbBackfillPage(); ok {
+		if err := subscription.JavdbBackfillPageValidator(v); err != nil {
+			return &ValidationError{Name: "javdb_backfill_page", err: fmt.Errorf(`ent: validator failed for field "Subscription.javdb_backfill_page": %w`, err)}
+		}
+	}
+	if _, ok := _c.mutation.JavdbBackfillDone(); !ok {
+		return &ValidationError{Name: "javdb_backfill_done", err: errors.New(`ent: missing required field "Subscription.javdb_backfill_done"`)}
+	}
+	if _, ok := _c.mutation.JavdbResolved(); !ok {
+		return &ValidationError{Name: "javdb_resolved", err: errors.New(`ent: missing required field "Subscription.javdb_resolved"`)}
+	}
 	return nil
 }
 
@@ -440,6 +569,10 @@ func (_c *SubscriptionCreate) createSpec() (*Subscription, *sqlgraph.CreateSpec)
 	if value, ok := _c.mutation.TargetID(); ok {
 		_spec.SetField(subscription.FieldTargetID, field.TypeString, value)
 		_node.TargetID = value
+	}
+	if value, ok := _c.mutation.WorkKey(); ok {
+		_spec.SetField(subscription.FieldWorkKey, field.TypeString, value)
+		_node.WorkKey = &value
 	}
 	if value, ok := _c.mutation.FanzaID(); ok {
 		_spec.SetField(subscription.FieldFanzaID, field.TypeString, value)
@@ -488,6 +621,26 @@ func (_c *SubscriptionCreate) createSpec() (*Subscription, *sqlgraph.CreateSpec)
 	if value, ok := _c.mutation.Checks(); ok {
 		_spec.SetField(subscription.FieldChecks, field.TypeInt, value)
 		_node.Checks = value
+	}
+	if value, ok := _c.mutation.BackfillPage(); ok {
+		_spec.SetField(subscription.FieldBackfillPage, field.TypeInt, value)
+		_node.BackfillPage = value
+	}
+	if value, ok := _c.mutation.BackfillDone(); ok {
+		_spec.SetField(subscription.FieldBackfillDone, field.TypeBool, value)
+		_node.BackfillDone = value
+	}
+	if value, ok := _c.mutation.JavdbBackfillPage(); ok {
+		_spec.SetField(subscription.FieldJavdbBackfillPage, field.TypeInt, value)
+		_node.JavdbBackfillPage = value
+	}
+	if value, ok := _c.mutation.JavdbBackfillDone(); ok {
+		_spec.SetField(subscription.FieldJavdbBackfillDone, field.TypeBool, value)
+		_node.JavdbBackfillDone = value
+	}
+	if value, ok := _c.mutation.JavdbResolved(); ok {
+		_spec.SetField(subscription.FieldJavdbResolved, field.TypeBool, value)
+		_node.JavdbResolved = value
 	}
 	if value, ok := _c.mutation.Error(); ok {
 		_spec.SetField(subscription.FieldError, field.TypeString, value)
@@ -578,6 +731,24 @@ func (u *SubscriptionUpsert) SetTargetID(v string) *SubscriptionUpsert {
 // UpdateTargetID sets the "target_id" field to the value that was provided on create.
 func (u *SubscriptionUpsert) UpdateTargetID() *SubscriptionUpsert {
 	u.SetExcluded(subscription.FieldTargetID)
+	return u
+}
+
+// SetWorkKey sets the "work_key" field.
+func (u *SubscriptionUpsert) SetWorkKey(v string) *SubscriptionUpsert {
+	u.Set(subscription.FieldWorkKey, v)
+	return u
+}
+
+// UpdateWorkKey sets the "work_key" field to the value that was provided on create.
+func (u *SubscriptionUpsert) UpdateWorkKey() *SubscriptionUpsert {
+	u.SetExcluded(subscription.FieldWorkKey)
+	return u
+}
+
+// ClearWorkKey clears the value of the "work_key" field.
+func (u *SubscriptionUpsert) ClearWorkKey() *SubscriptionUpsert {
+	u.SetNull(subscription.FieldWorkKey)
 	return u
 }
 
@@ -755,6 +926,78 @@ func (u *SubscriptionUpsert) AddChecks(v int) *SubscriptionUpsert {
 	return u
 }
 
+// SetBackfillPage sets the "backfill_page" field.
+func (u *SubscriptionUpsert) SetBackfillPage(v int) *SubscriptionUpsert {
+	u.Set(subscription.FieldBackfillPage, v)
+	return u
+}
+
+// UpdateBackfillPage sets the "backfill_page" field to the value that was provided on create.
+func (u *SubscriptionUpsert) UpdateBackfillPage() *SubscriptionUpsert {
+	u.SetExcluded(subscription.FieldBackfillPage)
+	return u
+}
+
+// AddBackfillPage adds v to the "backfill_page" field.
+func (u *SubscriptionUpsert) AddBackfillPage(v int) *SubscriptionUpsert {
+	u.Add(subscription.FieldBackfillPage, v)
+	return u
+}
+
+// SetBackfillDone sets the "backfill_done" field.
+func (u *SubscriptionUpsert) SetBackfillDone(v bool) *SubscriptionUpsert {
+	u.Set(subscription.FieldBackfillDone, v)
+	return u
+}
+
+// UpdateBackfillDone sets the "backfill_done" field to the value that was provided on create.
+func (u *SubscriptionUpsert) UpdateBackfillDone() *SubscriptionUpsert {
+	u.SetExcluded(subscription.FieldBackfillDone)
+	return u
+}
+
+// SetJavdbBackfillPage sets the "javdb_backfill_page" field.
+func (u *SubscriptionUpsert) SetJavdbBackfillPage(v int) *SubscriptionUpsert {
+	u.Set(subscription.FieldJavdbBackfillPage, v)
+	return u
+}
+
+// UpdateJavdbBackfillPage sets the "javdb_backfill_page" field to the value that was provided on create.
+func (u *SubscriptionUpsert) UpdateJavdbBackfillPage() *SubscriptionUpsert {
+	u.SetExcluded(subscription.FieldJavdbBackfillPage)
+	return u
+}
+
+// AddJavdbBackfillPage adds v to the "javdb_backfill_page" field.
+func (u *SubscriptionUpsert) AddJavdbBackfillPage(v int) *SubscriptionUpsert {
+	u.Add(subscription.FieldJavdbBackfillPage, v)
+	return u
+}
+
+// SetJavdbBackfillDone sets the "javdb_backfill_done" field.
+func (u *SubscriptionUpsert) SetJavdbBackfillDone(v bool) *SubscriptionUpsert {
+	u.Set(subscription.FieldJavdbBackfillDone, v)
+	return u
+}
+
+// UpdateJavdbBackfillDone sets the "javdb_backfill_done" field to the value that was provided on create.
+func (u *SubscriptionUpsert) UpdateJavdbBackfillDone() *SubscriptionUpsert {
+	u.SetExcluded(subscription.FieldJavdbBackfillDone)
+	return u
+}
+
+// SetJavdbResolved sets the "javdb_resolved" field.
+func (u *SubscriptionUpsert) SetJavdbResolved(v bool) *SubscriptionUpsert {
+	u.Set(subscription.FieldJavdbResolved, v)
+	return u
+}
+
+// UpdateJavdbResolved sets the "javdb_resolved" field to the value that was provided on create.
+func (u *SubscriptionUpsert) UpdateJavdbResolved() *SubscriptionUpsert {
+	u.SetExcluded(subscription.FieldJavdbResolved)
+	return u
+}
+
 // SetError sets the "error" field.
 func (u *SubscriptionUpsert) SetError(v string) *SubscriptionUpsert {
 	u.Set(subscription.FieldError, v)
@@ -857,6 +1100,27 @@ func (u *SubscriptionUpsertOne) SetTargetID(v string) *SubscriptionUpsertOne {
 func (u *SubscriptionUpsertOne) UpdateTargetID() *SubscriptionUpsertOne {
 	return u.Update(func(s *SubscriptionUpsert) {
 		s.UpdateTargetID()
+	})
+}
+
+// SetWorkKey sets the "work_key" field.
+func (u *SubscriptionUpsertOne) SetWorkKey(v string) *SubscriptionUpsertOne {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.SetWorkKey(v)
+	})
+}
+
+// UpdateWorkKey sets the "work_key" field to the value that was provided on create.
+func (u *SubscriptionUpsertOne) UpdateWorkKey() *SubscriptionUpsertOne {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.UpdateWorkKey()
+	})
+}
+
+// ClearWorkKey clears the value of the "work_key" field.
+func (u *SubscriptionUpsertOne) ClearWorkKey() *SubscriptionUpsertOne {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.ClearWorkKey()
 	})
 }
 
@@ -1060,6 +1324,90 @@ func (u *SubscriptionUpsertOne) AddChecks(v int) *SubscriptionUpsertOne {
 func (u *SubscriptionUpsertOne) UpdateChecks() *SubscriptionUpsertOne {
 	return u.Update(func(s *SubscriptionUpsert) {
 		s.UpdateChecks()
+	})
+}
+
+// SetBackfillPage sets the "backfill_page" field.
+func (u *SubscriptionUpsertOne) SetBackfillPage(v int) *SubscriptionUpsertOne {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.SetBackfillPage(v)
+	})
+}
+
+// AddBackfillPage adds v to the "backfill_page" field.
+func (u *SubscriptionUpsertOne) AddBackfillPage(v int) *SubscriptionUpsertOne {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.AddBackfillPage(v)
+	})
+}
+
+// UpdateBackfillPage sets the "backfill_page" field to the value that was provided on create.
+func (u *SubscriptionUpsertOne) UpdateBackfillPage() *SubscriptionUpsertOne {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.UpdateBackfillPage()
+	})
+}
+
+// SetBackfillDone sets the "backfill_done" field.
+func (u *SubscriptionUpsertOne) SetBackfillDone(v bool) *SubscriptionUpsertOne {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.SetBackfillDone(v)
+	})
+}
+
+// UpdateBackfillDone sets the "backfill_done" field to the value that was provided on create.
+func (u *SubscriptionUpsertOne) UpdateBackfillDone() *SubscriptionUpsertOne {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.UpdateBackfillDone()
+	})
+}
+
+// SetJavdbBackfillPage sets the "javdb_backfill_page" field.
+func (u *SubscriptionUpsertOne) SetJavdbBackfillPage(v int) *SubscriptionUpsertOne {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.SetJavdbBackfillPage(v)
+	})
+}
+
+// AddJavdbBackfillPage adds v to the "javdb_backfill_page" field.
+func (u *SubscriptionUpsertOne) AddJavdbBackfillPage(v int) *SubscriptionUpsertOne {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.AddJavdbBackfillPage(v)
+	})
+}
+
+// UpdateJavdbBackfillPage sets the "javdb_backfill_page" field to the value that was provided on create.
+func (u *SubscriptionUpsertOne) UpdateJavdbBackfillPage() *SubscriptionUpsertOne {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.UpdateJavdbBackfillPage()
+	})
+}
+
+// SetJavdbBackfillDone sets the "javdb_backfill_done" field.
+func (u *SubscriptionUpsertOne) SetJavdbBackfillDone(v bool) *SubscriptionUpsertOne {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.SetJavdbBackfillDone(v)
+	})
+}
+
+// UpdateJavdbBackfillDone sets the "javdb_backfill_done" field to the value that was provided on create.
+func (u *SubscriptionUpsertOne) UpdateJavdbBackfillDone() *SubscriptionUpsertOne {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.UpdateJavdbBackfillDone()
+	})
+}
+
+// SetJavdbResolved sets the "javdb_resolved" field.
+func (u *SubscriptionUpsertOne) SetJavdbResolved(v bool) *SubscriptionUpsertOne {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.SetJavdbResolved(v)
+	})
+}
+
+// UpdateJavdbResolved sets the "javdb_resolved" field to the value that was provided on create.
+func (u *SubscriptionUpsertOne) UpdateJavdbResolved() *SubscriptionUpsertOne {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.UpdateJavdbResolved()
 	})
 }
 
@@ -1337,6 +1685,27 @@ func (u *SubscriptionUpsertBulk) UpdateTargetID() *SubscriptionUpsertBulk {
 	})
 }
 
+// SetWorkKey sets the "work_key" field.
+func (u *SubscriptionUpsertBulk) SetWorkKey(v string) *SubscriptionUpsertBulk {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.SetWorkKey(v)
+	})
+}
+
+// UpdateWorkKey sets the "work_key" field to the value that was provided on create.
+func (u *SubscriptionUpsertBulk) UpdateWorkKey() *SubscriptionUpsertBulk {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.UpdateWorkKey()
+	})
+}
+
+// ClearWorkKey clears the value of the "work_key" field.
+func (u *SubscriptionUpsertBulk) ClearWorkKey() *SubscriptionUpsertBulk {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.ClearWorkKey()
+	})
+}
+
 // SetFanzaID sets the "fanza_id" field.
 func (u *SubscriptionUpsertBulk) SetFanzaID(v string) *SubscriptionUpsertBulk {
 	return u.Update(func(s *SubscriptionUpsert) {
@@ -1537,6 +1906,90 @@ func (u *SubscriptionUpsertBulk) AddChecks(v int) *SubscriptionUpsertBulk {
 func (u *SubscriptionUpsertBulk) UpdateChecks() *SubscriptionUpsertBulk {
 	return u.Update(func(s *SubscriptionUpsert) {
 		s.UpdateChecks()
+	})
+}
+
+// SetBackfillPage sets the "backfill_page" field.
+func (u *SubscriptionUpsertBulk) SetBackfillPage(v int) *SubscriptionUpsertBulk {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.SetBackfillPage(v)
+	})
+}
+
+// AddBackfillPage adds v to the "backfill_page" field.
+func (u *SubscriptionUpsertBulk) AddBackfillPage(v int) *SubscriptionUpsertBulk {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.AddBackfillPage(v)
+	})
+}
+
+// UpdateBackfillPage sets the "backfill_page" field to the value that was provided on create.
+func (u *SubscriptionUpsertBulk) UpdateBackfillPage() *SubscriptionUpsertBulk {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.UpdateBackfillPage()
+	})
+}
+
+// SetBackfillDone sets the "backfill_done" field.
+func (u *SubscriptionUpsertBulk) SetBackfillDone(v bool) *SubscriptionUpsertBulk {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.SetBackfillDone(v)
+	})
+}
+
+// UpdateBackfillDone sets the "backfill_done" field to the value that was provided on create.
+func (u *SubscriptionUpsertBulk) UpdateBackfillDone() *SubscriptionUpsertBulk {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.UpdateBackfillDone()
+	})
+}
+
+// SetJavdbBackfillPage sets the "javdb_backfill_page" field.
+func (u *SubscriptionUpsertBulk) SetJavdbBackfillPage(v int) *SubscriptionUpsertBulk {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.SetJavdbBackfillPage(v)
+	})
+}
+
+// AddJavdbBackfillPage adds v to the "javdb_backfill_page" field.
+func (u *SubscriptionUpsertBulk) AddJavdbBackfillPage(v int) *SubscriptionUpsertBulk {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.AddJavdbBackfillPage(v)
+	})
+}
+
+// UpdateJavdbBackfillPage sets the "javdb_backfill_page" field to the value that was provided on create.
+func (u *SubscriptionUpsertBulk) UpdateJavdbBackfillPage() *SubscriptionUpsertBulk {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.UpdateJavdbBackfillPage()
+	})
+}
+
+// SetJavdbBackfillDone sets the "javdb_backfill_done" field.
+func (u *SubscriptionUpsertBulk) SetJavdbBackfillDone(v bool) *SubscriptionUpsertBulk {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.SetJavdbBackfillDone(v)
+	})
+}
+
+// UpdateJavdbBackfillDone sets the "javdb_backfill_done" field to the value that was provided on create.
+func (u *SubscriptionUpsertBulk) UpdateJavdbBackfillDone() *SubscriptionUpsertBulk {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.UpdateJavdbBackfillDone()
+	})
+}
+
+// SetJavdbResolved sets the "javdb_resolved" field.
+func (u *SubscriptionUpsertBulk) SetJavdbResolved(v bool) *SubscriptionUpsertBulk {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.SetJavdbResolved(v)
+	})
+}
+
+// UpdateJavdbResolved sets the "javdb_resolved" field to the value that was provided on create.
+func (u *SubscriptionUpsertBulk) UpdateJavdbResolved() *SubscriptionUpsertBulk {
+	return u.Update(func(s *SubscriptionUpsert) {
+		s.UpdateJavdbResolved()
 	})
 }
 

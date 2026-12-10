@@ -10,6 +10,7 @@ import (
 	"github.com/ppxb/miyabi/internal/ent/actoralias"
 	"github.com/ppxb/miyabi/internal/ent/actorimage"
 	"github.com/ppxb/miyabi/internal/ent/actorprofile"
+	"github.com/ppxb/miyabi/internal/ent/actorwork"
 	"github.com/ppxb/miyabi/internal/ent/embynotification"
 	"github.com/ppxb/miyabi/internal/ent/file"
 	"github.com/ppxb/miyabi/internal/ent/metadatacache"
@@ -144,6 +145,16 @@ func init() {
 	actorprofileDescEnrichedProviders := actorprofileFields[17].Descriptor()
 	// actorprofile.DefaultEnrichedProviders holds the default value on creation for the enriched_providers field.
 	actorprofile.DefaultEnrichedProviders = actorprofileDescEnrichedProviders.Default.(string)
+	actorworkFields := schema.ActorWork{}.Fields()
+	_ = actorworkFields
+	// actorworkDescActorSubscriptionID is the schema descriptor for actor_subscription_id field.
+	actorworkDescActorSubscriptionID := actorworkFields[0].Descriptor()
+	// actorwork.ActorSubscriptionIDValidator is a validator for the "actor_subscription_id" field. It is called by the builders before save.
+	actorwork.ActorSubscriptionIDValidator = actorworkDescActorSubscriptionID.Validators[0].(func(int) error)
+	// actorworkDescMovieTargetID is the schema descriptor for movie_target_id field.
+	actorworkDescMovieTargetID := actorworkFields[1].Descriptor()
+	// actorwork.MovieTargetIDValidator is a validator for the "movie_target_id" field. It is called by the builders before save.
+	actorwork.MovieTargetIDValidator = actorworkDescMovieTargetID.Validators[0].(func(string) error)
 	embynotificationMixin := schema.EmbyNotification{}.Mixin()
 	embynotificationMixinFields0 := embynotificationMixin[0].Fields()
 	_ = embynotificationMixinFields0
@@ -477,39 +488,63 @@ func init() {
 	// subscription.TargetIDValidator is a validator for the "target_id" field. It is called by the builders before save.
 	subscription.TargetIDValidator = subscriptionDescTargetID.Validators[0].(func(string) error)
 	// subscriptionDescFanzaID is the schema descriptor for fanza_id field.
-	subscriptionDescFanzaID := subscriptionFields[2].Descriptor()
+	subscriptionDescFanzaID := subscriptionFields[3].Descriptor()
 	// subscription.DefaultFanzaID holds the default value on creation for the fanza_id field.
 	subscription.DefaultFanzaID = subscriptionDescFanzaID.Default.(string)
 	// subscriptionDescJavdbID is the schema descriptor for javdb_id field.
-	subscriptionDescJavdbID := subscriptionFields[3].Descriptor()
+	subscriptionDescJavdbID := subscriptionFields[4].Descriptor()
 	// subscription.DefaultJavdbID holds the default value on creation for the javdb_id field.
 	subscription.DefaultJavdbID = subscriptionDescJavdbID.Default.(string)
 	// subscriptionDescCode is the schema descriptor for code field.
-	subscriptionDescCode := subscriptionFields[4].Descriptor()
+	subscriptionDescCode := subscriptionFields[5].Descriptor()
 	// subscription.DefaultCode holds the default value on creation for the code field.
 	subscription.DefaultCode = subscriptionDescCode.Default.(string)
 	// subscriptionDescTitle is the schema descriptor for title field.
-	subscriptionDescTitle := subscriptionFields[5].Descriptor()
+	subscriptionDescTitle := subscriptionFields[6].Descriptor()
 	// subscription.DefaultTitle holds the default value on creation for the title field.
 	subscription.DefaultTitle = subscriptionDescTitle.Default.(string)
 	// subscriptionDescCover is the schema descriptor for cover field.
-	subscriptionDescCover := subscriptionFields[6].Descriptor()
+	subscriptionDescCover := subscriptionFields[7].Descriptor()
 	// subscription.DefaultCover holds the default value on creation for the cover field.
 	subscription.DefaultCover = subscriptionDescCover.Default.(string)
 	// subscriptionDescReleaseDate is the schema descriptor for release_date field.
-	subscriptionDescReleaseDate := subscriptionFields[7].Descriptor()
+	subscriptionDescReleaseDate := subscriptionFields[8].Descriptor()
 	// subscription.DefaultReleaseDate holds the default value on creation for the release_date field.
 	subscription.DefaultReleaseDate = subscriptionDescReleaseDate.Default.(string)
 	// subscriptionDescCursor is the schema descriptor for cursor field.
-	subscriptionDescCursor := subscriptionFields[10].Descriptor()
+	subscriptionDescCursor := subscriptionFields[11].Descriptor()
 	// subscription.DefaultCursor holds the default value on creation for the cursor field.
 	subscription.DefaultCursor = subscriptionDescCursor.Default.(string)
 	// subscriptionDescChecks is the schema descriptor for checks field.
-	subscriptionDescChecks := subscriptionFields[13].Descriptor()
+	subscriptionDescChecks := subscriptionFields[14].Descriptor()
 	// subscription.DefaultChecks holds the default value on creation for the checks field.
 	subscription.DefaultChecks = subscriptionDescChecks.Default.(int)
 	// subscription.ChecksValidator is a validator for the "checks" field. It is called by the builders before save.
 	subscription.ChecksValidator = subscriptionDescChecks.Validators[0].(func(int) error)
+	// subscriptionDescBackfillPage is the schema descriptor for backfill_page field.
+	subscriptionDescBackfillPage := subscriptionFields[15].Descriptor()
+	// subscription.DefaultBackfillPage holds the default value on creation for the backfill_page field.
+	subscription.DefaultBackfillPage = subscriptionDescBackfillPage.Default.(int)
+	// subscription.BackfillPageValidator is a validator for the "backfill_page" field. It is called by the builders before save.
+	subscription.BackfillPageValidator = subscriptionDescBackfillPage.Validators[0].(func(int) error)
+	// subscriptionDescBackfillDone is the schema descriptor for backfill_done field.
+	subscriptionDescBackfillDone := subscriptionFields[16].Descriptor()
+	// subscription.DefaultBackfillDone holds the default value on creation for the backfill_done field.
+	subscription.DefaultBackfillDone = subscriptionDescBackfillDone.Default.(bool)
+	// subscriptionDescJavdbBackfillPage is the schema descriptor for javdb_backfill_page field.
+	subscriptionDescJavdbBackfillPage := subscriptionFields[17].Descriptor()
+	// subscription.DefaultJavdbBackfillPage holds the default value on creation for the javdb_backfill_page field.
+	subscription.DefaultJavdbBackfillPage = subscriptionDescJavdbBackfillPage.Default.(int)
+	// subscription.JavdbBackfillPageValidator is a validator for the "javdb_backfill_page" field. It is called by the builders before save.
+	subscription.JavdbBackfillPageValidator = subscriptionDescJavdbBackfillPage.Validators[0].(func(int) error)
+	// subscriptionDescJavdbBackfillDone is the schema descriptor for javdb_backfill_done field.
+	subscriptionDescJavdbBackfillDone := subscriptionFields[18].Descriptor()
+	// subscription.DefaultJavdbBackfillDone holds the default value on creation for the javdb_backfill_done field.
+	subscription.DefaultJavdbBackfillDone = subscriptionDescJavdbBackfillDone.Default.(bool)
+	// subscriptionDescJavdbResolved is the schema descriptor for javdb_resolved field.
+	subscriptionDescJavdbResolved := subscriptionFields[19].Descriptor()
+	// subscription.DefaultJavdbResolved holds the default value on creation for the javdb_resolved field.
+	subscription.DefaultJavdbResolved = subscriptionDescJavdbResolved.Default.(bool)
 	subtitleMixin := schema.Subtitle{}.Mixin()
 	subtitleMixinFields0 := subtitleMixin[0].Fields()
 	_ = subtitleMixinFields0

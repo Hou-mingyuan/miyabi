@@ -47,7 +47,9 @@ import (
 const (
 	offlineSyncInterval  = 30 * time.Second
 	monitorCheckInterval = 5 * time.Minute
-	actorEnrichInterval  = 2 * time.Minute
+	// Actor backfill imports one page per tick, far below the daily check.
+	actorBackfillInterval = time.Minute
+	actorEnrichInterval   = 2 * time.Minute
 	// Finished tasks older than the retention window are pruned daily.
 	taskRetention     = 30 * 24 * time.Hour
 	taskPruneInterval = 24 * time.Hour
@@ -210,6 +212,10 @@ func New(ctx context.Context, cfg *config.Config, logger *slog.Logger) (_ *App, 
 		actors.NewMinNano(networkSvc.ProxyManager()),
 	)
 	monitorSvc := monitor.New(store.Client, catalogueSvc, fanza, followedActor(actorsSvc), taskSvc)
+	monitorSvc.SetActorIDResolver(catalogueSvc)
+	if err := monitorSvc.MigrateWorkKeys(ctx); err != nil {
+		return nil, fmt.Errorf("migrate subscription work keys: %w", err)
+	}
 	embySvc, err := emby.NewService(ctx, store.Client, emby.Config{
 		LocalDir:  cfg.EmbyDir,
 		PublicURL: cfg.PublicURL,
@@ -372,6 +378,9 @@ func (a *App) Run(ctx context.Context) error {
 	})
 	workers.Go(func() {
 		tasks.RunPeriodic(ctx, a.logger, "monitor", monitorCheckInterval, nil, a.monitors.Check)
+	})
+	workers.Go(func() {
+		tasks.RunPeriodic(ctx, a.logger, "actor backfill", actorBackfillInterval, nil, a.monitors.Backfill)
 	})
 	workers.Go(func() {
 		tasks.RunPeriodic(ctx, a.logger, "actor enrich", actorEnrichInterval, nil, a.actorsSvc.EnrichPending)
