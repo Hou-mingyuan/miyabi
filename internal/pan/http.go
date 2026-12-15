@@ -5,7 +5,6 @@ import (
 	"io"
 	"net/http"
 	"strings"
-	"time"
 
 	"github.com/ppxb/miyabi/internal/netx"
 )
@@ -13,10 +12,23 @@ import (
 // MaxBody bounds upstream response bodies read by pan providers.
 const MaxBody = 16 << 20
 
-// IsAuthRejection reports the HTTP statuses that mean the access token is no
-// longer accepted by a pan provider.
-func IsAuthRejection(status int) bool {
-	return status == http.StatusUnauthorized || status == http.StatusForbidden
+// IsAuthRejection checks a credentialed request. A generic 403 can come from
+// a permission check or a gateway, so require an explicit OAuth error there.
+func IsAuthRejection(status int, raw []byte) bool {
+	switch status {
+	case http.StatusUnauthorized:
+		return true
+	case http.StatusBadRequest, http.StatusForbidden:
+		var payload struct {
+			Error string `json:"error"`
+		}
+		return json.Unmarshal(raw, &payload) == nil && invalidCredential(payload.Error)
+	}
+	return false
+}
+
+func invalidCredential(code string) bool {
+	return code == "invalid_grant" || code == "invalid_token"
 }
 
 // ReadBody reads at most MaxBody bytes from an upstream response body.
@@ -27,10 +39,14 @@ func ReadBody(body io.Reader) ([]byte, error) {
 // NewHTTPClients builds the provider API client under the shared throttle
 // policy and the media client that only bounds the wait for response headers.
 func NewHTTPClients() (api, media *http.Client) {
-	apiTransport := netx.NewThrottleTransport(netx.DefaultThrottleOptions(http.DefaultTransport))
-	mediaTransport := http.DefaultTransport.(*http.Transport).Clone()
-	mediaTransport.ResponseHeaderTimeout = 35 * time.Second
-	return &http.Client{Transport: apiTransport}, &http.Client{Transport: mediaTransport}
+	apiTransport := netx.NewThrottleTransport(netx.DefaultThrottleOptions(netx.NewTransport(nil)))
+	return &http.Client{Transport: apiTransport}, newMediaClient()
+}
+
+func newMediaClient() *http.Client {
+	transport := netx.NewTransport(nil)
+	transport.ResponseHeaderTimeout = requestTimeout
+	return &http.Client{Transport: transport}
 }
 
 // UpstreamDetail renders a short ": detail" suffix for an upstream error body,

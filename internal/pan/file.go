@@ -32,10 +32,11 @@ type File struct {
 }
 
 type FilePage struct {
-	Files   []File
-	Path    []Directory
-	Total   int
-	HasMore bool
+	Files      []File
+	Path       []Directory
+	Total      int
+	HasMore    *bool
+	NextOffset int
 }
 
 func (client *Client) List(ctx context.Context, accessToken, directoryID string, offset, limit int) (FilePage, error) {
@@ -80,7 +81,7 @@ func (client *Client) List(ctx context.Context, accessToken, directoryID string,
 	}
 	page := FilePage{
 		Files: make([]File, len(result.Data)), Path: make([]Directory, len(result.Path)),
-		Total: int(total), HasMore: int64(offset+len(result.Data)) < total,
+		Total: int(total), HasMore: new(int64(offset+len(result.Data)) < total),
 	}
 	for index, file := range result.Data {
 		if file.Category != "0" && file.Category != "1" {

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -22,8 +23,8 @@ func TestLibraryListingAndMatchingShareLocalAndMountedScope(t *testing.T) {
 	var codes []string
 	var visible []int
 	for i, source := range []struct{ account, root string }{
-		{domain.LocalAccountID, "local"},
-		{domain.LocalAccountID, "another-local-root"},
+		{domain.LocalAccountID, enableTestLocalRoot(t, lib.Service)},
+		{domain.LocalAccountID, enableTestLocalRoot(t, lib.Service)},
 		{payload.Source.AccountID, payload.Source.Directory.ID},
 		{payload.Source.AccountID, "other-root"},
 		{"other-account", payload.Source.Directory.ID},
@@ -205,15 +206,9 @@ func TestLibraryListingReusesTheRecentTotalCount(t *testing.T) {
 func TestLibraryListingCountCacheEvictsInsteadOfClearing(t *testing.T) {
 	lib, _, _ := libraryFixture(t)
 	version := lib.listingVersion()
-	base := time.Now().Add(time.Minute)
-	lib.countMu.Lock()
-	lib.counts = make(map[string]listingCountEntry, listingCountCacheLimit)
 	for i := range listingCountCacheLimit {
-		lib.counts[fmt.Sprintf("filter-%d", i)] = listingCountEntry{
-			total: i, version: version, expires: base.Add(time.Duration(i) * time.Second),
-		}
+		lib.storeListingTotal(fmt.Sprintf("filter-%d", i), i, version, time.Minute+time.Duration(i)*time.Second)
 	}
-	lib.countMu.Unlock()
 
 	total, err := lib.cachedListingCount(t.Context(), "new-filter", time.Minute, func(context.Context) (int, error) {
 		return 99, nil
@@ -221,16 +216,14 @@ func TestLibraryListingCountCacheEvictsInsteadOfClearing(t *testing.T) {
 	if err != nil || total != 99 {
 		t.Fatalf("total = %d, err = %v", total, err)
 	}
-	lib.countMu.Lock()
-	defer lib.countMu.Unlock()
-	if len(lib.counts) != listingCountCacheLimit {
-		t.Fatalf("cache size = %d, want %d", len(lib.counts), listingCountCacheLimit)
+	for i := range listingCountCacheLimit {
+		value, ok := lib.cachedListingTotal(fmt.Sprintf("filter-%d", i), version)
+		if ok != (i != 0) || value != i {
+			t.Fatalf("filter-%d = %d, hit = %t", i, value, ok)
+		}
 	}
-	if _, ok := lib.counts["filter-0"]; ok {
-		t.Fatal("oldest entry was not evicted")
-	}
-	if entry, ok := lib.counts["new-filter"]; !ok || entry.total != 99 {
-		t.Fatalf("new entry = %+v, ok = %t", entry, ok)
+	if value, ok := lib.cachedListingTotal("new-filter", version); !ok || value != 99 {
+		t.Fatalf("new entry = %d, ok = %t", value, ok)
 	}
 }
 
@@ -357,10 +350,11 @@ func TestLibraryOrdersByCreatedAtAndFlagsCloudSource(t *testing.T) {
 	// regardless of source; the upstream upload time does not reorder anything.
 	lowUpload := create("LOW-UPT", payload.Source.AccountID, payload.Source.Directory.ID, 100, base.Add(10*time.Hour))
 	highUpload := create("HIGH-UPT", payload.Source.AccountID, payload.Source.Directory.ID, 900, base)
-	local := create("LOC-001", domain.LocalAccountID, "local", 999999, base.Add(20*time.Hour))
+	localRoot := enableTestLocalRoot(t, lib.Service)
+	local := create("LOC-001", domain.LocalAccountID, localRoot, 999999, base.Add(20*time.Hour))
 	// A 115-account file outside the mounted root stays local: it must not be
 	// badged as 115.
-	stray := create("STRAY-001", domain.LocalAccountID, "local", 1, base.Add(6*time.Hour))
+	stray := create("STRAY-001", domain.LocalAccountID, localRoot, 1, base.Add(6*time.Hour))
 	lib.database.File.Create().SetFileID("stray-cloud").SetName("stray.mp4").SetSize(1).
 		SetAccountID(payload.Source.AccountID).SetRootID("other-root").SetUploadTime(9999999).SetMovieID(stray).ExecX(ctx)
 
@@ -379,11 +373,13 @@ func TestLibraryOrdersByCreatedAtAndFlagsCloudSource(t *testing.T) {
 	}
 	for _, movie := range page.Movies {
 		wantSource := ""
+		wantSources := []string(nil)
 		if movie.ID == highUpload || movie.ID == lowUpload {
 			wantSource = "115"
+			wantSources = []string{"115"}
 		}
-		if movie.Source != wantSource {
-			t.Fatalf("movie %d source = %q, want %q", movie.ID, movie.Source, wantSource)
+		if movie.Source != wantSource || !slices.Equal(movie.FileSources, wantSources) {
+			t.Fatalf("movie %d source = %q, sources = %v, want %q / %v", movie.ID, movie.Source, movie.FileSources, wantSource, wantSources)
 		}
 	}
 }
@@ -393,6 +389,7 @@ func TestLibraryBrowseFiltersSortAndOptions(t *testing.T) {
 	ctx := t.Context()
 	db := lib.database
 	cloudAccount, cloudRoot := payload.Source.AccountID, payload.Source.Directory.ID
+	localRoot := enableTestLocalRoot(t, lib.Service)
 
 	tagA := db.Tag.Create().SetProvider("javdb").SetSourceID("tag-a").SetName("A tag").SaveX(ctx)
 	tagB := db.Tag.Create().SetProvider("javdb").SetSourceID("tag-b").SetName("B tag").SaveX(ctx)
@@ -418,7 +415,7 @@ func TestLibraryBrowseFiltersSortAndOptions(t *testing.T) {
 		film := builder.SaveX(ctx)
 		account, root := cloudAccount, cloudRoot
 		if local {
-			account, root = domain.LocalAccountID, "local"
+			account, root = domain.LocalAccountID, localRoot
 		}
 		db.File.Create().SetFileID(code).SetName(code + ".mp4").SetSize(1).
 			SetAccountID(account).SetRootID(root).SetMovieID(film.ID).ExecX(ctx)

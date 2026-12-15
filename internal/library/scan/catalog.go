@@ -2,8 +2,6 @@ package scan
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"path"
 	"regexp"
 	"slices"
@@ -12,84 +10,12 @@ import (
 
 	"github.com/ppxb/miyabi/internal/codeid"
 	"github.com/ppxb/miyabi/internal/database"
-	"github.com/ppxb/miyabi/internal/domain"
 	"github.com/ppxb/miyabi/internal/drive"
 	"github.com/ppxb/miyabi/internal/ent"
 	"github.com/ppxb/miyabi/internal/ent/file"
-	"github.com/ppxb/miyabi/internal/ent/movie"
 	"github.com/ppxb/miyabi/internal/pan"
 	"github.com/ppxb/miyabi/internal/tasks"
 )
-
-// catalog discovers movie folders from the root listing. A folder whose name
-// carries a catalogue number becomes a deferred folder index; only folders
-// whose names are not catalogue numbers are listed in full.
-func (r *scanRun) catalog(ctx context.Context) error {
-	r.seen = map[string]bool{r.payload.Source.Directory.ID: true}
-	r.codes = make(map[string]bool)
-	directories, err := LoadScanCheckpoint(ctx, r.scanner.db, r.taskID)
-	if err != nil {
-		return err
-	}
-	r.directories = directories
-	if len(r.directories) == 0 {
-		r.directories = []Directory{{ID: r.payload.Source.Directory.ID, Path: r.payload.Source.Directory.Path}}
-	}
-	for _, directory := range r.directories {
-		r.seen[directory.ID] = true
-	}
-	// Directory skipping keeps the original all-row set, so a folder whose only
-	// child is a movie placeholder is still considered indexed.
-	var indexedParents map[string]bool
-	if r.payload.Incremental {
-		var err error
-		indexedParents, err = r.indexedParentSet(ctx)
-		if err != nil {
-			return fmt.Errorf("load indexed directories: %w", err)
-		}
-	}
-	indexed, err := r.loadCatalogIndex(ctx)
-	if err != nil {
-		return fmt.Errorf("load catalog file index: %w", err)
-	}
-	for next := 0; next < len(r.directories); next++ {
-		directory := r.directories[next]
-		r.payload.Scan.CurrentPath = directory.Path
-		if err := r.checkpoint(ctx); err != nil {
-			if retainErr := r.retainSkippedDirectories(ctx); retainErr != nil {
-				return errors.Join(err, retainErr)
-			}
-			if saveErr := r.saveCheckpoint(ctx, next); saveErr != nil {
-				return errors.Join(err, saveErr)
-			}
-			return err
-		}
-		if next%checkpointEvery == 0 {
-			if err := r.retainSkippedDirectories(ctx); err != nil {
-				return err
-			}
-			if err := r.saveCheckpoint(ctx, next); err != nil {
-				return err
-			}
-		}
-		if err := r.catalogDirectory(ctx, directory, indexedParents, indexed); err != nil {
-			return err
-		}
-	}
-	if err := r.retainSkippedDirectories(ctx); err != nil {
-		return err
-	}
-
-	r.payload.Scan.Stage = "reconciling"
-	r.payload.Scan.CurrentPath = r.payload.Source.Directory.Path
-	if err := FinishScanTraversal(ctx, r.scanner.db, r.taskID, *r.payload, r.scanner.tasksSvc); err != nil {
-		return err
-	}
-	if err := tasks.Checkpoint(ctx, r.scanner.db); err != nil {
-		return err
-	}
-	return r.reconcile(ctx)
-}
 
 // catalogIndex snapshots the non-folder files already indexed for a source.
 // Catalog scans consult it per movie folder, replacing one prefix LIKE EXISTS
@@ -101,7 +27,7 @@ type catalogIndex struct {
 
 func (r *scanRun) loadCatalogIndex(ctx context.Context) (*catalogIndex, error) {
 	// Include rows written by the current scan: a resumed scan must recognise
-	// files it already retained, and catalogFolder never filters by scan ID.
+	// files it already retained.
 	scope := database.LibraryFiles(r.payload.Source)
 	query := r.scanner.db.File.Query().Where(scope, file.IsFolderEQ(false))
 	var parentIDs []string
@@ -137,118 +63,79 @@ func (index *catalogIndex) hasFilesUnder(folderID, folderPath string) bool {
 	return next < len(index.paths) && strings.HasPrefix(index.paths[next], prefix)
 }
 
-func (r *scanRun) catalogDirectory(ctx context.Context, directory Directory, indexedParents map[string]bool, indexed *catalogIndex) error {
-	var directoryVideos []Video
-	var sidecars []pan.File
-	err := drive.WalkFilePages(ctx, func(offset int) (pan.FilePage, error) {
-		if r.scanner.pace != nil {
-			if err := r.scanner.pace(ctx); err != nil {
-				return pan.FilePage{}, err
-			}
-		}
-		page, err := r.session.List(ctx, directory.ID, offset)
-		if err != nil {
-			return pan.FilePage{}, err
-		}
-		if r.payload.Source.Directory.ID != "0" &&
-			!slices.ContainsFunc(page.Path, func(d pan.Directory) bool { return d.ID == r.payload.Source.Directory.ID }) {
-			return pan.FilePage{}, domain.E(domain.KindConflict, "该文件夹已移出媒体目录，请重新扫描", nil)
-		}
-		return page, nil
-	}, func(page pan.FilePage) (bool, error) {
-		for _, entry := range page.Files {
-			if r.seen[entry.ID] {
-				continue
-			}
-			r.seen[entry.ID] = true
-			if entry.IsDirectory {
-				r.payload.Scan.DirectoriesDiscovered++
-				if code := catalogCode(entry.Name); code != "" {
-					if err := r.catalogFolder(ctx, directory, entry, code, indexed); err != nil {
-						return false, err
-					}
-					continue
-				}
-				childPath := path.Join(directory.Path, entry.Name)
-				if r.payload.Incremental && indexedParents[entry.ID] {
-					r.skippedDirectories = append(r.skippedDirectories, Directory{ID: entry.ID, Path: childPath})
-					r.payload.Scan.DirectoriesSkipped++
-					continue
-				}
-				r.directories = append(r.directories, Directory{ID: entry.ID, Path: childPath})
-				continue
-			}
-			r.payload.Scan.FilesScanned++
-			if strings.EqualFold(path.Ext(entry.Name), ".nfo") {
-				sidecars = append(sidecars, entry)
-			}
-			if domain.IsVideo(entry.Name) {
-				directoryVideos = append(directoryVideos, IdentifyVideo(entry))
-			}
-		}
-		if !page.HasMore {
-			r.payload.Scan.DirectoriesScanned++
-		}
-		return true, nil
-	})
-	if err != nil {
-		return fmt.Errorf("scan %s: %w", directory.Path, err)
-	}
-	if len(directoryVideos) == 0 {
+const catalogFolderBatchSize = 100
+
+type catalogFolderEntry struct {
+	entry      pan.File
+	code       string
+	folderPath string
+}
+
+// A numbered folder is either already expanded or indexed as a placeholder.
+// Unnumbered children stay in the ordinary traversal queue.
+func (r *scanRun) discoverDirectory(ctx context.Context, parent Directory, entry pan.File, pending *[]catalogFolderEntry) error {
+	if r.seenDirectories[entry.ID] {
 		return nil
 	}
-	if err := resolveDirectoryParts(ctx, r.scanner.db, r.payload.Source.AccountID, directory.Path, directoryVideos, sidecars); err != nil {
-		return err
+	r.seenDirectories[entry.ID] = true
+	child := Directory{ID: entry.ID, Path: path.Join(parent.Path, entry.Name)}
+	r.payload.Scan.DirectoriesDiscovered++
+	var code string
+	if r.catalog != nil {
+		code = catalogCode(entry.Name)
 	}
-	if len(sidecars) > 0 {
-		if err := applyKnownCodes(ctx, r.scanner.db, r.payload.Source.AccountID, directoryVideos, r.payload.OfflineTaskID == 0); err != nil {
+	if code == "" {
+		r.directories = append(r.directories, child)
+		return nil
+	}
+	r.payload.Scan.DirectoriesSkipped++
+	if r.catalog.hasFilesUnder(child.ID, child.Path) {
+		r.skippedDirectories = append(r.skippedDirectories, child)
+		return nil
+	}
+	*pending = append(*pending, catalogFolderEntry{entry: entry, code: code, folderPath: child.Path})
+	if len(*pending) == catalogFolderBatchSize {
+		if err := r.saveCatalogFolders(ctx, parent.ID, *pending); err != nil {
 			return err
 		}
-	}
-	for start := 0; start < len(directoryVideos); start += 100 {
-		chunk := directoryVideos[start:min(start+100, len(directoryVideos))]
-		if err := r.savePage(ctx, directory.Path, chunk, func(identified []Video) []Video {
-			for _, video := range identified {
-				if video.Code != "" {
-					r.payload.Scan.MatchedFiles++
-					r.codes[video.Code] = true
-				} else {
-					r.payload.Scan.UnmatchedFiles++
-				}
-			}
-			r.payload.Scan.Movies = len(r.codes)
-			return identified
-		}); err != nil {
-			return err
-		}
+		*pending = (*pending)[:0]
 	}
 	return nil
 }
 
-func (r *scanRun) catalogFolder(ctx context.Context, parent Directory, entry pan.File, code string, indexed *catalogIndex) error {
-	folderPath := path.Join(parent.Path, entry.Name)
-	if indexed.hasFilesUnder(entry.ID, folderPath) {
-		r.skippedDirectories = append(r.skippedDirectories, Directory{ID: entry.ID, Path: folderPath})
-		r.payload.Scan.DirectoriesSkipped++
+func (r *scanRun) saveCatalogFolders(ctx context.Context, parentID string, batch []catalogFolderEntry) error {
+	if len(batch) == 0 {
 		return nil
 	}
-	r.payload.Scan.DirectoriesSkipped++
+	seenCodes := make(map[string]struct{}, len(batch))
+	codes := make([]string, 0, len(batch))
+	for _, item := range batch {
+		if _, ok := seenCodes[item.code]; ok {
+			continue
+		}
+		seenCodes[item.code] = struct{}{}
+		codes = append(codes, item.code)
+	}
 	return r.withCommit(ctx, func(tx *ent.Tx) error {
-		existed, err := tx.Movie.Query().Where(movie.CodeEQ(code)).Exist(ctx)
+		ids, err := indexMovies(ctx, tx, codes)
 		if err != nil {
 			return err
 		}
-		ids, err := indexMovies(ctx, tx, []string{code})
-		if err != nil {
+		placeholders := make([]drive.FolderPlaceholder, len(batch))
+		for i, item := range batch {
+			placeholders[i] = drive.FolderPlaceholder{
+				MovieID:    ids[item.code],
+				ParentID:   parentID,
+				FolderID:   item.entry.ID,
+				Name:       item.entry.Name,
+				FolderPath: item.folderPath,
+				UploadTime: item.entry.UploadTime,
+			}
+		}
+		if err := drive.CreateFolderPlaceholders(ctx, tx, r.payload.Source, r.payload.ScanID, placeholders); err != nil {
 			return err
 		}
-		if !existed {
-			r.payload.Scan.Movies++
-		}
-		if err := drive.CreateFolderPlaceholder(ctx, tx, r.payload.Source, ids[code], parent.ID, entry.ID,
-			entry.Name, folderPath, r.payload.ScanID, entry.UploadTime); err != nil {
-			return err
-		}
+		r.trackMovies(tx, ids)
 		r.notifyAfterCommit(tx, tasks.ChangeLibrary, false)
 		return nil
 	})

@@ -8,6 +8,7 @@ import (
 	"container/list"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -21,6 +22,7 @@ import (
 
 	"github.com/ppxb/miyabi/internal/domain"
 	"github.com/ppxb/miyabi/internal/pan"
+	"golang.org/x/sync/singleflight"
 )
 
 const (
@@ -43,14 +45,27 @@ type Client struct {
 	mu        sync.Mutex
 	names     map[string]*list.Element
 	nameOrder *list.List
+	lookups   singleflight.Group
 }
 
-// nameCacheLimit bounds directory/file name lookups; entries are evicted LRU.
-const nameCacheLimit = 1024
+const (
+	nameCacheLimit = 1024
+	nameCacheTTL   = 5 * time.Minute
+)
 
 type nameCacheEntry struct {
-	id   string
-	name string
+	key          string
+	name         string
+	parents      string
+	parentsKnown bool
+	expiresAt    time.Time
+}
+
+// IDs are local to an account. Use a fixed-size prefix so neither the cache
+// nor the in-flight lookup group retains credentials.
+func directoryScope(accessToken string) string {
+	digest := sha256.Sum256([]byte(accessToken))
+	return string(digest[:])
 }
 
 func New() *Client { return NewWithBases(accountBase, apiBase) }
@@ -92,24 +107,10 @@ func (e *apiError) PublicMessage() string { return e.msg }
 func (e *apiError) Retryable() bool { return pan.IsRateLimitMessage(e.msg) }
 
 func (e *apiError) RetryWait() time.Duration {
-	if e.Retryable() {
-		return pan.RateLimitCooldown
-	}
-	return 0
+	return pan.RateLimitWait(e.msg)
 }
 
-func (e *apiError) DomainKind() domain.Kind {
-	switch {
-	case e.Is(pan.ErrUnauthorized):
-		return domain.KindUnauthorized
-	case e.Is(pan.ErrNotFound):
-		return domain.KindNotFound
-	case e.Is(pan.ErrOfflineExists):
-		return domain.KindConflict
-	default:
-		return domain.KindUpstream
-	}
-}
+func (e *apiError) DomainKind() domain.Kind { return pan.APIErrorKind(e) }
 
 func (e *apiError) Is(target error) bool {
 	switch target {
@@ -196,7 +197,7 @@ func (c *Client) call(ctx context.Context, method, address string, headers map[s
 	if err != nil {
 		return err
 	}
-	if pan.IsAuthRejection(status) {
+	if pan.IsAuthRejection(status, raw) {
 		return pan.ErrUnauthorized
 	}
 	if status < 200 || status >= 300 {
@@ -246,7 +247,7 @@ func (c *Client) callAccount(ctx context.Context, method, token, path string, bo
 	if err != nil {
 		return err
 	}
-	if pan.IsAuthRejection(status) {
+	if pan.IsAuthRejection(status, raw) {
 		return pan.ErrUnauthorized
 	}
 	if status < 200 || status >= 300 {
@@ -347,23 +348,7 @@ func (c *Client) space(ctx context.Context, accessToken string) (pan.AccountSpac
 	if err := c.callAPI(ctx, accessToken, "/nd.bizassets.s/v1/get_assets", map[string]any{}, &data); err != nil {
 		return pan.AccountSpace{}, err
 	}
-	total := numberInt64(data.Total)
-	used := numberInt64(data.Used)
-	if total < 0 {
-		total = 0
-	}
-	if used < 0 {
-		used = 0
-	}
-	remaining := total - used
-	if remaining < 0 {
-		remaining = 0
-	}
-	return pan.AccountSpace{
-		Total:     pan.SpaceAmount{Bytes: total, Formatted: pan.FormatBytes(total)},
-		Used:      pan.SpaceAmount{Bytes: used, Formatted: pan.FormatBytes(used)},
-		Remaining: pan.SpaceAmount{Bytes: remaining, Formatted: pan.FormatBytes(remaining)},
-	}, nil
+	return pan.NewAccountSpace(numberInt64(data.Total), numberInt64(data.Used)), nil
 }
 
 func numberInt64(value json.Number) int64 {
@@ -387,11 +372,7 @@ func (c *Client) ExchangeToken(context.Context, *pan.Login) (pan.Tokens, error) 
 }
 
 func (c *Client) RefreshToken(ctx context.Context, refreshToken string) (pan.Tokens, error) {
-	var result struct {
-		AccessToken  string `json:"access_token"`
-		RefreshToken string `json:"refresh_token"`
-		ExpiresIn    int64  `json:"expires_in"`
-	}
+	var result pan.RefreshResponse
 	err := c.callAccount(ctx, http.MethodPost, "", "/v1/auth/token", map[string]string{
 		"client_id":     clientID,
 		"grant_type":    "refresh_token",
@@ -400,22 +381,10 @@ func (c *Client) RefreshToken(ctx context.Context, refreshToken string) (pan.Tok
 	if err != nil {
 		return pan.Tokens{}, err
 	}
-	if result.AccessToken == "" {
-		return pan.Tokens{}, pan.ErrUnauthorized
-	}
-	return pan.NewTokens(result.AccessToken, result.RefreshToken, result.ExpiresIn), nil
+	return result.Tokens("光鸭", refreshToken)
 }
 
-// DeviceLogin is the device authorization response behind the website's QR
-// login. VerificationURIComplete is the URL rendered as the QR code.
-type DeviceLogin struct {
-	DeviceCode              string `json:"device_code"`
-	UserCode                string `json:"user_code"`
-	ExpiresIn               int64  `json:"expires_in"`
-	Interval                int64  `json:"interval"`
-	VerificationURI         string `json:"verification_url"`
-	VerificationURIComplete string `json:"verification_uri_complete"`
-}
+type DeviceLogin = pan.DeviceLogin
 
 // BeginDeviceLogin starts the same device authorization flow the website uses
 // for QR login.
@@ -448,52 +417,11 @@ func (c *Client) PollDeviceLogin(ctx context.Context, deviceCode string) (pan.To
 	if err != nil {
 		return pan.Tokens{}, pan.LoginWaiting, err
 	}
-	var result struct {
-		AccessToken      string `json:"access_token"`
-		RefreshToken     string `json:"refresh_token"`
-		ExpiresIn        int64  `json:"expires_in"`
-		Error            string `json:"error"`
-		ErrorDescription string `json:"error_description"`
+	result, err := pan.DecodeDevicePoll(status, raw)
+	if err != nil {
+		return pan.Tokens{}, pan.LoginWaiting, domain.E(domain.KindUpstream, "解析光鸭登录响应失败", err)
 	}
-	if len(raw) > 0 {
-		if err := json.Unmarshal(raw, &result); err != nil && status >= 200 && status < 300 {
-			return pan.Tokens{}, pan.LoginWaiting,
-				domain.E(domain.KindUpstream, "解析光鸭登录响应失败", err)
-		}
-	}
-	switch result.Error {
-	case "authorization_pending", "slow_down":
-		return pan.Tokens{}, pan.LoginWaiting, nil
-	case "access_denied":
-		return pan.Tokens{}, pan.LoginCanceled, nil
-	case "expired_token", "invalid_grant":
-		return pan.Tokens{}, pan.LoginExpired, nil
-	}
-	if status == http.StatusUnauthorized || status == http.StatusForbidden {
-		return pan.Tokens{}, pan.LoginWaiting,
-			domain.E(domain.KindUpstream, "光鸭登录请求被拒绝", nil)
-	}
-	if status == http.StatusTooManyRequests {
-		return pan.Tokens{}, pan.LoginWaiting,
-			domain.E(domain.KindRateLimited, "光鸭登录请求过于频繁，请稍后再试", nil)
-	}
-	if status < 200 || status >= 300 {
-		detail := strings.TrimSpace(result.ErrorDescription)
-		if detail == "" {
-			detail = strings.TrimSpace(result.Error)
-		}
-		message := "光鸭登录失败"
-		if detail != "" {
-			message += ": " + detail
-		}
-		return pan.Tokens{}, pan.LoginWaiting, domain.E(domain.KindUpstream, message, nil)
-	}
-	if result.AccessToken == "" {
-		return pan.Tokens{}, pan.LoginWaiting,
-			domain.E(domain.KindUpstream, "光鸭登录未返回令牌", nil)
-	}
-	return pan.NewTokens(result.AccessToken, result.RefreshToken, result.ExpiresIn),
-		pan.LoginAuthorized, nil
+	return result.Result(status, "光鸭")
 }
 
 type fileItem struct {
@@ -559,50 +487,46 @@ func (c *Client) List(ctx context.Context, accessToken, directoryID string, offs
 		return pan.FilePage{}, err
 	}
 	result := pan.FilePage{
-		Files:   make([]pan.File, len(data.List)),
-		Total:   data.Total,
-		HasMore: offset+len(data.List) < data.Total,
+		Files:      make([]pan.File, len(data.List)),
+		Total:      data.Total,
+		NextOffset: (page + 1) * limit,
 	}
+	scope := directoryScope(accessToken)
 	for i, item := range data.List {
 		if item.directory() {
-			c.rememberName(item.FileID, item.Name)
+			c.rememberDirectory(scope, item, directoryID == "" || item.FullParentID != "")
 		}
 		result.Files[i] = item.file()
 	}
-	result.Path = c.pathFor(ctx, accessToken, directoryID, data.List)
+	result.Path = c.pathFor(ctx, accessToken, scope, directoryID, data.List)
 	return result, nil
 }
 
 func (c *Client) Info(ctx context.Context, accessToken, fileID string) (pan.FileInfo, error) {
-	item, videoGCID, err := c.detail(ctx, accessToken, fileID)
+	item, err := c.detail(ctx, accessToken, fileID)
 	if err != nil {
 		return pan.FileInfo{}, err
 	}
-	if item.FileID == "" {
-		return pan.FileInfo{}, pan.ErrNotFound
-	}
-	if item.GCID == "" {
-		item.GCID = videoGCID
-	}
+	scope := directoryScope(accessToken)
 	if item.directory() {
-		c.rememberName(item.FileID, item.Name)
+		c.rememberDirectory(scope, item, true)
 	}
 	file := item.file()
 	file.PickCode = fileID
 	return pan.FileInfo{
 		File: file,
-		Path: c.pathFromIDs(ctx, accessToken, splitIDs(item.FullParentID)),
+		Path: c.pathFromIDs(ctx, accessToken, scope, splitIDs(item.FullParentID)),
 	}, nil
 }
 
 type videoResource struct {
-	GCID              string `json:"gcid"`
-	MediaID           string `json:"media_id"`
-	DefaultResolution bool   `json:"defaultResolution"`
-	VideoResourceInfo `json:"info"`
+	GCID              string            `json:"gcid"`
+	MediaID           string            `json:"media_id"`
+	DefaultResolution bool              `json:"defaultResolution"`
+	Info              videoResourceInfo `json:"info"`
 }
 
-type VideoResourceInfo struct {
+type videoResourceInfo struct {
 	Source            json.Number `json:"source"`
 	DefaultResolution bool        `json:"defaultResolution"`
 	Resolution        *struct {
@@ -621,7 +545,7 @@ func (resource videoResource) id() string {
 }
 
 func (resource videoResource) source() int {
-	value, err := resource.Source.Int64()
+	value, err := resource.Info.Source.Int64()
 	if err != nil {
 		return 0
 	}
@@ -629,15 +553,15 @@ func (resource videoResource) source() int {
 }
 
 func (resource videoResource) defaultResolution() bool {
-	return resource.DefaultResolution || resource.VideoResourceInfo.DefaultResolution
+	return resource.DefaultResolution || resource.Info.DefaultResolution
 }
 
 func (resource videoResource) pixels() int {
-	if resource.Resolution != nil && resource.Resolution.Width > 0 && resource.Resolution.Height > 0 {
-		return resource.Resolution.Width * resource.Resolution.Height
+	if resolution := resource.Info.Resolution; resolution != nil && resolution.Width > 0 && resolution.Height > 0 {
+		return resolution.Width * resolution.Height
 	}
-	if resource.Width > 0 && resource.Height > 0 {
-		return resource.Width * resource.Height
+	if resource.Info.Width > 0 && resource.Info.Height > 0 {
+		return resource.Info.Width * resource.Info.Height
 	}
 	return int(^uint(0) >> 1)
 }
@@ -673,7 +597,7 @@ func selectVideoGCID(resources []videoResource) string {
 	return best.id()
 }
 
-func (c *Client) detail(ctx context.Context, accessToken, fileID string) (fileItem, string, error) {
+func (c *Client) detail(ctx context.Context, accessToken, fileID string) (fileItem, error) {
 	var data struct {
 		FileInfo      fileItem        `json:"fileInfo"`
 		VideoResource []videoResource `json:"videoResource"`
@@ -681,9 +605,15 @@ func (c *Client) detail(ctx context.Context, accessToken, fileID string) (fileIt
 	err := c.callAPI(ctx, accessToken, "/nd.bizuserres.s/v1/file/get_file_detail",
 		map[string]string{"fileId": fileID}, &data)
 	if err != nil {
-		return fileItem{}, "", err
+		return fileItem{}, err
 	}
-	return data.FileInfo, selectVideoGCID(data.VideoResource), nil
+	if data.FileInfo.FileID == "" {
+		return fileItem{}, pan.ErrNotFound
+	}
+	if data.FileInfo.GCID == "" {
+		data.FileInfo.GCID = selectVideoGCID(data.VideoResource)
+	}
+	return data.FileInfo, nil
 }
 
 func (c *Client) ReadMetadata(ctx context.Context, accessToken, pickCode string, limit int64) ([]byte, error) {
@@ -691,38 +621,19 @@ func (c *Client) ReadMetadata(ctx context.Context, accessToken, pickCode string,
 	if err != nil {
 		return nil, err
 	}
-	if limit <= 0 {
-		limit = 2 << 20
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("range", fmt.Sprintf("bytes=0-%d", limit-1))
-	req.Header.Set("user-agent", pan.MediaUserAgent)
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return nil, domain.E(domain.KindUpstream, "读取光鸭文件失败", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
-		return nil, &statusError{
+	return pan.ReadMetadataRange(ctx, c.media, address, limit, "读取光鸭文件", func(resp *http.Response) error {
+		return &statusError{
 			message:    fmt.Sprintf("读取光鸭文件返回 HTTP %d", resp.StatusCode),
 			status:     resp.StatusCode,
 			retryAfter: domain.ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now()),
 		}
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, limit))
-	if err != nil {
-		return nil, domain.E(domain.KindUpstream, "读取光鸭文件内容失败", err)
-	}
-	return body, nil
+	})
 }
 
 // DownloadURL returns a direct media URL. Videos (identified by gcid) use the
 // VOD endpoint directly; sidecar files use the ordinary download endpoint.
 func (c *Client) DownloadURL(ctx context.Context, accessToken, pickCode, _ string) (string, error) {
-	info, err := c.Info(ctx, accessToken, pickCode)
+	info, err := c.detail(ctx, accessToken, pickCode)
 	if err != nil {
 		return "", err
 	}
@@ -785,7 +696,7 @@ type cloudTask struct {
 }
 
 func (c *Client) AddOffline(ctx context.Context, accessToken, uri, directoryID string) (string, error) {
-	hash, ok := magnetHash(uri)
+	hash, ok := pan.MagnetHash(uri)
 	if !ok {
 		return "", domain.E(domain.KindInvalid, "不是有效的磁力链", nil)
 	}
@@ -823,7 +734,7 @@ func (c *Client) RemoveOffline(ctx context.Context, accessToken, hash string) er
 	taskID := ""
 	err := c.walkCloudTasks(ctx, accessToken, func(tasks []cloudTask) (bool, error) {
 		for _, task := range tasks {
-			if strings.EqualFold(magnetHashOfTask(task), hash) {
+			if taskHash, ok := pan.MagnetHash(task.Res); ok && strings.EqualFold(taskHash, hash) {
 				taskID = task.TaskID
 				return false, nil
 			}
@@ -850,13 +761,14 @@ func (c *Client) OfflineTasks(ctx context.Context, accessToken string, page int)
 	if err != nil {
 		return pan.OfflinePage{}, err
 	}
-	result := pan.OfflinePage{PageCount: 1, Tasks: make([]pan.OfflineTask, 0, len(tasks))}
+	result := pan.OfflinePage{PageCount: 1, Tasks: make([]pan.OfflineTask, 0, len(tasks)), OmitsTargetDirectory: true}
 	for _, task := range tasks {
-		hash := magnetHashOfTask(task)
-		if hash == "" {
+		hash, ok := pan.MagnetHash(task.Res)
+		if !ok {
 			continue
 		}
 		progress, hasProgress := numberFloat(task.Progress)
+		progress = pan.ClampProgress(progress)
 		status := pan.OfflineStatusWaiting
 		switch task.Status {
 		case 0:
@@ -873,8 +785,8 @@ func (c *Client) OfflineTasks(ctx context.Context, accessToken string, page int)
 		result.Tasks = append(result.Tasks, pan.OfflineTask{
 			Hash:            hash,
 			Status:          status,
-			Progress:        int(clampProgress(progress)),
-			RawProgress:     clampProgress(progress),
+			Progress:        int(progress),
+			RawProgress:     progress,
 			ProgressUnknown: !hasProgress,
 			FileID:          task.FileID,
 		})
@@ -894,11 +806,14 @@ func (c *Client) cloudTasks(ctx context.Context, accessToken string) ([]cloudTas
 	return all, nil
 }
 
+const maxCloudTaskPages = 1000
+
 // walkCloudTasks pages through the upstream task list and stops when visit
 // returns false.
 func (c *Client) walkCloudTasks(ctx context.Context, accessToken string, visit func([]cloudTask) (bool, error)) error {
 	cursor := ""
-	for {
+	seen := make(map[string]bool)
+	for range maxCloudTaskPages {
 		var data struct {
 			List   []cloudTask `json:"list"`
 			Cursor string      `json:"cursor"`
@@ -918,73 +833,96 @@ func (c *Client) walkCloudTasks(ctx context.Context, accessToken string, visit f
 		if !more || data.Cursor == "" || len(data.List) == 0 {
 			return nil
 		}
+		if seen[data.Cursor] {
+			return domain.E(domain.KindUpstream, "光鸭离线任务列表返回重复的分页游标", nil)
+		}
+		seen[data.Cursor] = true
 		cursor = data.Cursor
 	}
+	return domain.E(domain.KindUpstream, "光鸭离线任务列表超过分页上限", nil)
 }
 
 func (c *Client) OpenMedia(ctx context.Context, method, address string, headers http.Header) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(ctx, method, address, nil)
-	if err != nil {
-		return nil, err
-	}
-	for key, values := range headers {
-		for _, value := range values {
-			req.Header.Add(key, value)
-		}
-	}
-	if req.Header.Get("user-agent") == "" {
-		req.Header.Set("user-agent", pan.MediaUserAgent)
-	}
-	return c.media.Do(req)
+	return pan.OpenMedia(ctx, c.media, method, address, headers, pan.MediaUserAgent)
 }
 
-func (c *Client) rememberName(id, name string) {
-	if id == "" || name == "" {
-		return
+func (c *Client) rememberDirectory(scope string, item fileItem, parentsKnown bool) nameCacheEntry {
+	key := scope + item.FileID
+	entry := nameCacheEntry{
+		key: key, name: item.Name, parents: item.FullParentID,
+		parentsKnown: parentsKnown, expiresAt: time.Now().Add(nameCacheTTL),
+	}
+	if item.FileID == "" || item.Name == "" {
+		return entry
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if element, ok := c.names[id]; ok {
-		element.Value.(*nameCacheEntry).name = name
+	if element, ok := c.names[key]; ok {
+		element.Value = entry
 		c.nameOrder.MoveToFront(element)
-		return
+		return entry
 	}
-	c.names[id] = c.nameOrder.PushFront(&nameCacheEntry{id: id, name: name})
+	c.names[key] = c.nameOrder.PushFront(entry)
 	if c.nameOrder.Len() > nameCacheLimit {
 		oldest := c.nameOrder.Back()
 		c.nameOrder.Remove(oldest)
-		delete(c.names, oldest.Value.(*nameCacheEntry).id)
+		delete(c.names, oldest.Value.(nameCacheEntry).key)
 	}
+	return entry
 }
 
-func (c *Client) cachedName(id string) string {
+func (c *Client) cachedDirectory(key string) nameCacheEntry {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	element, ok := c.names[id]
+	element, ok := c.names[key]
 	if !ok {
-		return ""
+		return nameCacheEntry{}
+	}
+	entry := element.Value.(nameCacheEntry)
+	if !time.Now().Before(entry.expiresAt) {
+		c.nameOrder.Remove(element)
+		delete(c.names, key)
+		return nameCacheEntry{}
 	}
 	c.nameOrder.MoveToFront(element)
-	return element.Value.(*nameCacheEntry).name
+	return entry
 }
 
-// nameOf resolves a display name on a best-effort basis: path metadata must
-// not fail a file listing, so lookup errors leave the name empty.
-func (c *Client) nameOf(ctx context.Context, accessToken, id string) string {
-	if name := c.cachedName(id); name != "" {
-		return name
+// Directory names are best effort. A failed lookup leaves the ID visible and
+// can be retried by a later listing.
+func (c *Client) directory(ctx context.Context, accessToken, scope, id string, needParents bool) nameCacheEntry {
+	key := scope + id
+	entry := c.cachedDirectory(key)
+	if ctx.Err() != nil || entry.name != "" && (!needParents || entry.parentsKnown) {
+		return entry
 	}
-	item, _, err := c.detail(ctx, accessToken, id)
-	if err != nil {
-		return ""
+	result := c.lookups.DoChan(key, func() (any, error) {
+		if cached := c.cachedDirectory(key); cached.parentsKnown {
+			return cached, nil
+		}
+		// Each waiter can leave independently while the shared request finishes.
+		lookupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		item, err := c.detail(lookupCtx, accessToken, id)
+		if err != nil {
+			return nil, err
+		}
+		return c.rememberDirectory(scope, item, true), nil
+	})
+	select {
+	case <-ctx.Done():
+		return entry
+	case lookup := <-result:
+		if lookup.Err != nil {
+			return entry
+		}
+		return lookup.Val.(nameCacheEntry)
 	}
-	c.rememberName(id, item.Name)
-	return item.Name
 }
 
-func (c *Client) pathFor(ctx context.Context, accessToken, directoryID string, entries []fileItem) []pan.Directory {
+func (c *Client) pathFor(ctx context.Context, accessToken, scope, directoryID string, entries []fileItem) []pan.Directory {
 	if directoryID == "" || directoryID == "0" {
-		return nil
+		return []pan.Directory{{ID: "0", Name: "光鸭根目录"}}
 	}
 	var ids []string
 	for _, entry := range entries {
@@ -994,28 +932,24 @@ func (c *Client) pathFor(ctx context.Context, accessToken, directoryID string, e
 		}
 	}
 	if len(ids) == 0 {
-		item, _, err := c.detail(ctx, accessToken, directoryID)
-		if err == nil {
-			ids = splitIDs(item.FullParentID)
-			if item.FileID != "" {
-				ids = append(ids, item.FileID)
-			}
-			c.rememberName(item.FileID, item.Name)
-		}
+		entry := c.directory(ctx, accessToken, scope, directoryID, true)
+		parents := c.pathFromIDs(ctx, accessToken, scope, splitIDs(entry.parents))
+		return append(parents, pan.Directory{ID: directoryID, Name: entry.name})
 	}
-	if len(ids) == 0 || ids[len(ids)-1] != directoryID {
+	if ids[len(ids)-1] != directoryID {
 		ids = append(ids, directoryID)
 	}
-	return c.pathFromIDs(ctx, accessToken, ids)
+	return c.pathFromIDs(ctx, accessToken, scope, ids)
 }
 
-func (c *Client) pathFromIDs(ctx context.Context, accessToken string, ids []string) []pan.Directory {
+func (c *Client) pathFromIDs(ctx context.Context, accessToken, scope string, ids []string) []pan.Directory {
 	result := make([]pan.Directory, 0, len(ids))
 	for _, id := range ids {
 		if id == "" {
 			continue
 		}
-		result = append(result, pan.Directory{ID: id, Name: c.nameOf(ctx, accessToken, id)})
+		entry := c.directory(ctx, accessToken, scope, id, false)
+		result = append(result, pan.Directory{ID: id, Name: entry.name})
 	}
 	return result
 }
@@ -1040,46 +974,4 @@ func numberFloat(value json.Number) (float64, bool) {
 		return 0, false
 	}
 	return number, true
-}
-
-func clampProgress(value float64) float64 {
-	if value < 0 {
-		return 0
-	}
-	if value > 100 {
-		return 100
-	}
-	return value
-}
-
-func magnetHash(uri string) (string, bool) {
-	lower := strings.ToLower(uri)
-	index := strings.Index(lower, "btih:")
-	if index < 0 {
-		return "", false
-	}
-	hash := lower[index+len("btih:"):]
-	if end := strings.IndexAny(hash, "&?"); end >= 0 {
-		hash = hash[:end]
-	}
-	if len(hash) != 40 || !isHex(hash) {
-		return "", false
-	}
-	return hash, true
-}
-
-func magnetHashOfTask(task cloudTask) string {
-	if hash, ok := magnetHash(task.Res); ok {
-		return hash
-	}
-	return ""
-}
-
-func isHex(value string) bool {
-	for _, char := range value {
-		if (char < '0' || char > '9') && (char < 'a' || char > 'f') {
-			return false
-		}
-	}
-	return true
 }

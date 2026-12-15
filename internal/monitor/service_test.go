@@ -2,6 +2,7 @@ package monitor
 
 import (
 	"context"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -194,6 +195,29 @@ func newFixture(t *testing.T) fixture {
 	return f
 }
 
+func (service *Service) ActorFeed(ctx context.Context, actorSubscriptionID, page, limit int) ([]Item, error) {
+	result, err := service.ActorFeedPage(ctx, actorSubscriptionID, page, limit)
+	return result.Items, err
+}
+
+func TestEmptyUpdateLeavesSubscriptionAndNotificationsUntouched(t *testing.T) {
+	f, ctx := newFixture(t), t.Context()
+	item, err := f.addMovie(ctx, "m1", AddMovieOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := f.client.Subscription.GetX(ctx, item.ID)
+	version := f.tasks.Version()
+	got, err := f.service.Update(ctx, item.ID, UpdateOptions{})
+	if err != nil || got.ID != item.ID || !got.UpdatedAt.Equal(before.UpdatedAt) {
+		t.Fatalf("empty update returned %+v, %v", got, err)
+	}
+	after := f.client.Subscription.GetX(ctx, item.ID)
+	if !after.UpdatedAt.Equal(before.UpdatedAt) || f.tasks.Version() != version {
+		t.Fatal("empty update wrote or published a change")
+	}
+}
+
 func TestMovieSubscriptionLifecycle(t *testing.T) {
 	f, ctx := newFixture(t), t.Context()
 	item, err := f.addMovie(ctx, "m1", AddMovieOptions{})
@@ -274,6 +298,24 @@ func TestSubscriptionSettings(t *testing.T) {
 	}
 }
 
+func TestActorTargetsIncludeAllAvatarsNewestFirst(t *testing.T) {
+	f, ctx := newFixture(t), t.Context()
+	var actors []*ent.SubscriptionCreate
+	for i := range 101 {
+		key := strconv.Itoa(i)
+		actors = append(actors, f.client.Subscription.Create().SetKind(subscription.KindActor).
+			SetTargetID(key).SetTitle("Actor "+key).SetCover("avatar-"+key).SetStatus(subscription.StatusActive))
+	}
+	f.client.Subscription.CreateBulk(actors...).ExecX(ctx)
+	targets, err := f.service.Targets(ctx, "actor")
+	if err != nil || len(targets) != 101 {
+		t.Fatalf("actor count=%d err=%v", len(targets), err)
+	}
+	if targets[0].Title != "Actor 100" || targets[0].Cover != "avatar-100" || targets[100].TargetID != "0" {
+		t.Fatalf("first=%+v last=%+v", targets[0], targets[100])
+	}
+}
+
 func TestSubscriptionTargetsAndPagination(t *testing.T) {
 	f, ctx := newFixture(t), t.Context()
 	f.discover.actorMovies["act1"] = []domain.Movie{
@@ -312,7 +354,7 @@ func TestSubscriptionTargetsAndPagination(t *testing.T) {
 	}
 
 	// Pagination test
-	page1, err := f.service.List(ctx, "movie", 1, 2)
+	page1, err := f.service.List(ctx, "movie", -1, 2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -362,7 +404,10 @@ func TestActorFeedPageReportsTotalWithoutOverlappingPages(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	first, err := f.service.ActorFeedPage(ctx, actor.ID, 1, 1)
+	first, err := f.service.ActorFeedPage(ctx, actor.ID, 0, 1)
+	if first.Page != 1 {
+		t.Fatalf("non-positive page was not normalized: %d", first.Page)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}

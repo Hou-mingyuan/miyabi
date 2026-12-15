@@ -34,7 +34,8 @@ func (r *scanRun) processPageTx(ctx context.Context, tx *ent.Tx, directoryPath s
 		for _, video := range videos {
 			ids = append(ids, video.ID)
 		}
-		previous, err := tx.File.Query().Where(file.FileIDIn(ids...)).
+		account := file.AccountIDEQ(r.payload.Source.AccountID)
+		previous, err := tx.File.Query().Where(account, file.FileIDIn(ids...)).
 			Select(file.FieldID, file.FieldFileID, file.FieldName, file.FieldParentID, file.FieldSize,
 				file.FieldSha1, file.FieldPickCode, file.FieldUploadTime, file.FieldAccountID, file.FieldRootID, file.FieldPath, file.FieldMovieID).
 			WithMovie(func(q *ent.MovieQuery) {
@@ -95,6 +96,9 @@ func (r *scanRun) processPageTx(ctx context.Context, tx *ent.Tx, directoryPath s
 			}
 			maps.Copy(codes, indexed)
 		}
+		if r.movieIDs != nil {
+			r.trackMovies(tx, codes)
+		}
 		builders := make([]*ent.FileCreate, 0, len(videos))
 		var unchanged []string
 		var previousMovies []int
@@ -123,13 +127,13 @@ func (r *scanRun) processPageTx(ctx context.Context, tx *ent.Tx, directoryPath s
 			builders = append(builders, builder)
 		}
 		if len(builders) > 0 {
-			if err := tx.File.CreateBulk(builders...).OnConflictColumns(file.FieldFileID).
+			if err := tx.File.CreateBulk(builders...).OnConflictColumns(file.FieldAccountID, file.FieldFileID).
 				UpdateNewValues().UpdateMovieID().Exec(ctx); err != nil {
 				return fmt.Errorf("index scanned files: %w", err)
 			}
 		}
 		if len(unchanged) > 0 {
-			if err := tx.File.Update().Where(file.FileIDIn(unchanged...)).SetScanID(r.payload.ScanID).Exec(ctx); err != nil {
+			if err := tx.File.Update().Where(account, file.FileIDIn(unchanged...)).SetScanID(r.payload.ScanID).Exec(ctx); err != nil {
 				return fmt.Errorf("mark unchanged scanned files: %w", err)
 			}
 		}
@@ -180,6 +184,23 @@ func (r *scanRun) processPageTx(ctx context.Context, tx *ent.Tx, directoryPath s
 	return nil
 }
 
+// Folder aliases and video names may resolve to the same movie. Only count
+// their final associations once the batch has committed.
+func (r *scanRun) trackMovies(tx *ent.Tx, ids map[string]int) {
+	tx.OnCommit(func(next ent.Committer) ent.Committer {
+		return ent.CommitFunc(func(ctx context.Context, tx *ent.Tx) error {
+			if err := next.Commit(ctx, tx); err != nil {
+				return err
+			}
+			for _, id := range ids {
+				r.movieIDs[id] = struct{}{}
+			}
+			r.payload.Scan.Movies = len(r.movieIDs)
+			return nil
+		})
+	})
+}
+
 // Keep revisions and wakeups consistent with committed scan data.
 func (r *scanRun) notifyAfterCommit(tx *ent.Tx, change tasks.Change, queued bool) {
 	svc := r.scanner.tasksSvc
@@ -200,7 +221,7 @@ func (r *scanRun) notifyAfterCommit(tx *ent.Tx, change tasks.Change, queued bool
 				svc.NotifyUI()
 			}
 			if queued {
-				svc.WakePool()
+				svc.WakePool(tasks.KindScrape)
 			}
 			return nil
 		})

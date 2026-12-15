@@ -11,8 +11,7 @@ export function MovieStateBadge({
   movie: MovieIdentity
   hideViewed?: boolean
 }) {
-  const { state } = useMovieState(movie)
-  const isViewed = useIsMovieViewed(movie.id)
+  const { state, isPlaceholderData } = useMovieState(movie)
 
   if (state === 'in_library') {
     return <Badge variant="library">已入库</Badge>
@@ -23,10 +22,13 @@ export function MovieStateBadge({
   if (state === 'processing') {
     return <Badge variant="frosted">入库处理中</Badge>
   }
-  if (!hideViewed && isViewed) {
-    return <Badge variant="success">已浏览</Badge>
-  }
-  return null
+  if (hideViewed || isPlaceholderData || !movie.id.trim()) return null
+  return <ViewedBadge id={movie.id} />
+}
+
+function ViewedBadge({ id }: { id: string }) {
+  const viewed = useIsMovieViewed(id)
+  return viewed ? <Badge variant="success">已浏览</Badge> : null
 }
 
 /** Source and quality badges shared by the library card and the player info. */
@@ -35,16 +37,22 @@ export function LibraryMovieBadges({
 }: {
   movie: {
     source?: string
+    file_sources?: string[]
     has_subtitle?: boolean
     has_uncensored?: boolean
     has_cracked?: boolean
   }
 }) {
+  const providers = Array.from(
+    new Set(movie.file_sources?.length ? movie.file_sources : movie.source ? [movie.source] : [])
+  ).filter(isPanProvider)
   return (
     <>
-      {movie.source && isPanProvider(movie.source) ? (
-        <Badge variant="frosted">{providerLabel(movie.source)}</Badge>
-      ) : null}
+      {providers.map(provider => (
+        <Badge key={provider} variant="frosted">
+          {providerLabel(provider)}
+        </Badge>
+      ))}
       {movie.has_subtitle ? <Badge variant="frosted">中文</Badge> : null}
       {movie.has_uncensored || movie.has_cracked ? <Badge variant="frosted">无码</Badge> : null}
     </>

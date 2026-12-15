@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -27,6 +28,40 @@ func testClient(t *testing.T, handler http.HandlerFunc) *Client {
 func writeJSON(w http.ResponseWriter, body string) {
 	w.Header().Set("content-type", "application/json")
 	_, _ = io.WriteString(w, body)
+}
+
+func TestRefreshToken(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		status int
+		body   string
+		want   string
+		kind   domain.Kind
+	}{
+		{"omitted", 200, `{"access_token":"new"}`, "old", 0},
+		{"rotated", 200, `{"access_token":"new","refresh_token":"next"}`, "next", 0},
+		{"invalid grant", 400, `{"error":"invalid_grant"}`, "", domain.KindUnauthorized},
+		{"invalid token", 403, `{"error":"invalid_token"}`, "", domain.KindUnauthorized},
+		{"unauthorized", 401, "unauthorized", "", domain.KindUnauthorized},
+		{"blocked", 403, `{"message":"invalid_token"}`, "", domain.KindUpstream},
+		{"incomplete", 200, `{}`, "", domain.KindUpstream},
+		{"temporary failure", 503, `{"error":"invalid_grant"}`, "", domain.KindUpstream},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			client := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(test.status)
+				fmt.Fprint(w, test.body)
+			})
+			got, err := client.RefreshToken(t.Context(), "old")
+			if test.want != "" {
+				if err != nil || got.AccessToken != "new" || got.RefreshToken != test.want {
+					t.Fatalf("unexpected refresh result, err = %v", err)
+				}
+			} else if !domain.IsKind(err, test.kind) || errors.Is(err, pan.ErrUnauthorized) != (test.kind == domain.KindUnauthorized) {
+				t.Fatalf("want %v, got %v", test.kind, err)
+			}
+		})
+	}
 }
 
 func TestAccount(t *testing.T) {
@@ -63,6 +98,32 @@ func TestAccount(t *testing.T) {
 	}
 }
 
+func TestListAdvancesByPageAfterShortResponses(t *testing.T) {
+	client := testClient(t, func(writer http.ResponseWriter, request *http.Request) {
+		var body struct{ Page int }
+		if err := json.NewDecoder(request.Body).Decode(&body); err != nil {
+			t.Error(err)
+			return
+		}
+		writeJSON(writer, fmt.Sprintf(`{"msg":"success","data":{"total":3,"list":[{"fileId":"%d","resType":1}]}}`, body.Page+1))
+	})
+	defer client.Close()
+	offset := 0
+	for _, want := range []string{"1", "2", "3"} {
+		page, err := client.List(t.Context(), t.Name(), "0", offset, 3)
+		if err != nil || len(page.Files) != 1 || page.Files[0].ID != want {
+			t.Fatalf("offset=%d want file %s err=%v", offset, want, err)
+		}
+		if page.HasMore != nil || page.NextOffset != offset+3 || page.Total != 3 {
+			t.Fatalf("unexpected pagination at offset %d", offset)
+		}
+		if len(page.Path) != 1 || page.Path[0].ID != "0" || page.Path[0].Name != "光鸭根目录" {
+			t.Fatalf("root path = %+v", page.Path)
+		}
+		offset = page.NextOffset
+	}
+}
+
 func TestListUsesFileIDAsPickCodeAndBuildsPath(t *testing.T) {
 	client := testClient(t, func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -91,7 +152,7 @@ func TestListUsesFileIDAsPickCodeAndBuildsPath(t *testing.T) {
 	if len(page.Path) != 1 || page.Path[0].ID != "10" || page.Path[0].Name != "Movies" {
 		t.Fatalf("path = %+v", page.Path)
 	}
-	if page.Total != 1 || page.HasMore {
+	if page.Total != 1 || page.HasMore != nil {
 		t.Fatalf("page = %+v", page)
 	}
 }
@@ -141,9 +202,11 @@ func TestDownloadURLMapsSizeLimitForSidecar(t *testing.T) {
 }
 
 func TestDownloadURLUsesVODForVideo(t *testing.T) {
+	var details atomic.Int32
 	client := testClient(t, func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/nd.bizuserres.s/v1/file/get_file_detail":
+			details.Add(1)
 			writeJSON(w, `{"msg":"success","data":{
 				"fileInfo":{"fileId":"100","fileName":"Movie.mp4","resType":1,"fullParentIds":"10/"},
 				"videoResource":[{"gcid":"VIDEO-GCID"}]}}`)
@@ -159,6 +222,9 @@ func TestDownloadURLUsesVODForVideo(t *testing.T) {
 	}
 	if address != "https://cdn.example/vod.mp4" {
 		t.Fatalf("address = %q", address)
+	}
+	if got := details.Load(); got != 1 {
+		t.Fatalf("download issued %d detail requests, want only the file", got)
 	}
 }
 
@@ -382,28 +448,213 @@ func TestOfflineTasksAggregatesCursorPages(t *testing.T) {
 
 func TestNameCacheEvictsLeastRecentlyUsed(t *testing.T) {
 	client := testClient(t, func(http.ResponseWriter, *http.Request) {})
+	remember := func(id, name string) { client.rememberDirectory("", fileItem{FileID: id, Name: name}, true) }
 	for i := 0; i < nameCacheLimit; i++ {
-		client.rememberName(fmt.Sprintf("id-%d", i), fmt.Sprintf("name-%d", i))
+		remember(fmt.Sprintf("id-%d", i), fmt.Sprintf("name-%d", i))
 	}
-	client.rememberName("id-500", "renamed")
-	if got := client.cachedName("id-500"); got != "renamed" {
+	remember("id-500", "renamed")
+	if got := client.cachedDirectory("id-500").name; got != "renamed" {
 		t.Fatalf("updated entry = %q", got)
 	}
 	if got := client.nameOrder.Len(); got != nameCacheLimit {
 		t.Fatalf("cache size after update = %d", got)
 	}
-	if got := client.cachedName("id-0"); got != "name-0" {
+	if got := client.cachedDirectory("id-0").name; got != "name-0" {
 		t.Fatalf("cached id-0 = %q", got)
 	}
-	client.rememberName("overflow", "overflow")
-	if got := client.cachedName("id-0"); got != "name-0" {
+	remember("overflow", "overflow")
+	if got := client.cachedDirectory("id-0").name; got != "name-0" {
 		t.Fatalf("recently used entry evicted: %q", got)
 	}
-	if got := client.cachedName("id-1"); got != "" {
+	if got := client.cachedDirectory("id-1").name; got != "" {
 		t.Fatalf("least recently used entry retained: %q", got)
 	}
-	if got := client.cachedName("overflow"); got != "overflow" {
+	if got := client.cachedDirectory("overflow").name; got != "overflow" {
 		t.Fatalf("new entry missing: %q", got)
+	}
+}
+
+func TestDirectoryCacheExpiresAndScopesEntries(t *testing.T) {
+	c := New()
+	defer c.Close()
+	c.rememberDirectory("one/", fileItem{FileID: "1", Name: "First"}, true)
+	c.rememberDirectory("two/", fileItem{FileID: "1", Name: "Second"}, true)
+	element := c.names["one/1"]
+	entry := element.Value.(nameCacheEntry)
+	entry.expiresAt = time.Now().Add(-time.Second)
+	element.Value = entry
+	if c.cachedDirectory("one/1").name != "" || c.cachedDirectory("two/1").name != "Second" || c.nameOrder.Len() != 1 {
+		t.Fatal("expiry must affect only the matching directory and scope")
+	}
+}
+
+func TestConcurrentAncestorLookupsShareOneRequest(t *testing.T) {
+	var calls atomic.Int32
+	started := make(chan struct{})
+	release := make(chan struct{})
+	c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			close(started)
+		}
+		<-release
+		writeJSON(w, `{"msg":"success","data":{"fileInfo":{"fileId":"10","fileName":"Movies","resType":2}}}`)
+	})
+	scope := directoryScope("")
+	first, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	left := make(chan struct{})
+	go func() {
+		defer close(left)
+		c.directory(first, "", scope, "10", false)
+	}()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		close(release)
+		t.Fatal("directory lookup did not start")
+	}
+	cancel()
+	select {
+	case <-left:
+	case <-time.After(time.Second):
+		close(release)
+		t.Fatal("canceled caller waited for the shared request")
+	}
+	const readers = 12
+	results := make(chan string, readers)
+	for range readers {
+		go func() {
+			results <- c.directory(t.Context(), "", scope, "10", false).name
+		}()
+	}
+	close(release)
+	for range readers {
+		if name := <-results; name != "Movies" {
+			t.Fatalf("unexpected directory name %q", name)
+		}
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("concurrent lookups made %d requests", calls.Load())
+	}
+}
+
+func TestEmptyDirectoryRetriesIncompletePath(t *testing.T) {
+	var details atomic.Int32
+	c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/userres/v1/file/get_file_list" {
+			writeJSON(w, `{"msg":"success","data":{"list":[]}}`)
+			return
+		}
+		if details.Add(1) == 1 {
+			writeJSON(w, `{"msg":"success","data":{}}`)
+			return
+		}
+		writeJSON(w, `{"msg":"success","data":{"fileInfo":{"fileId":"2","fileName":"B","resType":2,"fullParentIds":"1/"}}}`)
+	})
+	scope := directoryScope("")
+	c.rememberDirectory(scope, fileItem{FileID: "1", Name: "A"}, true)
+	c.rememberDirectory(scope, fileItem{FileID: "2", Name: "B"}, false)
+	for i := range 3 {
+		page, err := c.List(t.Context(), "", "2", 0, 50)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			if len(page.Path) != 1 || page.Path[0].Name != "B" {
+				t.Fatalf("lost known name after failed lookup: %+v", page.Path)
+			}
+		} else if len(page.Path) != 2 || page.Path[0].Name != "A" || page.Path[1].Name != "B" {
+			t.Fatalf("incomplete path after retry: %+v", page.Path)
+		}
+	}
+	if details.Load() != 2 {
+		t.Fatalf("directory detail requests = %d, want 2", details.Load())
+	}
+}
+
+func TestEmptyDirectoryReusesListedParents(t *testing.T) {
+	var details atomic.Int32
+	c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/userres/v1/file/get_file_list":
+			var req struct {
+				Parent string `json:"parentId"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Error(err)
+			}
+			switch req.Parent {
+			case "":
+				writeJSON(w, `{"data":{"list":[{"fileId":"1","fileName":"A","resType":2}]}}`)
+			case "1":
+				writeJSON(w, `{"data":{"list":[{"fileId":"2","fileName":"B","resType":2,"fullParentIds":"1/"}]}}`)
+			default:
+				writeJSON(w, `{"data":{"list":[]}}`)
+			}
+		default:
+			details.Add(1)
+			writeJSON(w, `{"data":{}}`)
+		}
+	})
+	for _, id := range []string{"0", "1", "2", "2"} {
+		page, err := c.List(t.Context(), "", id, 0, 50)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if id == "2" && (len(page.Path) != 2 || page.Path[0].Name != "A" || page.Path[1].Name != "B") {
+			t.Fatalf("empty directory path = %+v", page.Path)
+		}
+	}
+	if details.Load() != 0 {
+		t.Fatalf("listed ancestors required %d extra calls", details.Load())
+	}
+}
+
+type probeTransport func(*http.Request) (*http.Response, error)
+
+func (f probeTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestCloudTaskPaginationBounds(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		pages int
+	}{
+		{"repeated", 1},
+		{"cycle", 2},
+		{"limit", maxCloudTaskPages},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := NewWithBases("", "https://example.invalid")
+			calls := 0
+			c.http.Transport = probeTransport(func(r *http.Request) (*http.Response, error) {
+				calls++
+				if calls > maxCloudTaskPages {
+					return nil, errors.New("exceeded request budget")
+				}
+				body := fmt.Sprintf(`{"msg":"success","data":{"cursor":"page-%d","list":[{}]}}`, calls%tc.pages)
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}, nil
+			})
+			items, err := c.cloudTasks(t.Context(), "")
+			if !domain.IsKind(err, domain.KindUpstream) || items != nil || calls != min(tc.pages+1, maxCloudTaskPages) {
+				t.Fatalf("pagination calls=%d results=%d err=%v", calls, len(items), err)
+			}
+		})
+	}
+}
+
+func TestReadMetadataUsesMediaTransport(t *testing.T) {
+	c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, `{"msg":"success","data":{"signedURL":"https://example.invalid/content"}}`)
+	})
+	c.media.Transport = probeTransport(func(r *http.Request) (*http.Response, error) {
+		if r.Header.Get("Range") != "bytes=0-2" || r.UserAgent() != pan.MediaUserAgent {
+			t.Error("unexpected media request headers")
+		}
+		return &http.Response{StatusCode: 206, Body: io.NopCloser(strings.NewReader("abcdef"))}, nil
+	})
+	body, err := c.ReadMetadata(t.Context(), "", "1", 3)
+	if err != nil || string(body) != "abc" {
+		t.Fatalf("metadata = %q, %v", body, err)
 	}
 }
 
@@ -489,16 +740,6 @@ func TestPollDeviceLoginMapsUpstreamError(t *testing.T) {
 	}
 	if !domain.IsKind(err, domain.KindUpstream) {
 		t.Fatalf("kind = %v", domain.KindOf(err))
-	}
-}
-
-func TestMagnetHash(t *testing.T) {
-	hash, ok := magnetHash("magnet:?xt=urn:btih:62CB85B6C39D7038B330EF922FE7BB830394E311&dn=x")
-	if !ok || hash != "62cb85b6c39d7038b330ef922fe7bb830394e311" {
-		t.Fatalf("hash = %q, ok = %v", hash, ok)
-	}
-	if _, ok := magnetHash("magnet:?xt=urn:btih:not-hex"); ok {
-		t.Fatal("accepted invalid hash")
 	}
 }
 

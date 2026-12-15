@@ -90,10 +90,9 @@ export function useTasks() {
     queryKey: taskKeys.all,
     queryFn: async ({ signal }) =>
       parseTasks(await apiGet<unknown>('/api/tasks', undefined, signal)),
+    enabled: !streamAvailable,
     staleTime: Infinity,
-    // The SSE stream sends an authoritative snapshot on connect; only fall
-    // back to an extra HTTP fetch once the stream is known to be unavailable.
-    refetchOnMount: streamAvailable ? false : 'always'
+    refetchOnMount: 'always'
   })
 }
 
@@ -126,7 +125,7 @@ export function isTaskActive(task: Task) {
   return task.status === 'queued' || task.status === 'running'
 }
 
-export function isTaskStatus(value: unknown): value is TaskStatus {
+function isTaskStatus(value: unknown): value is TaskStatus {
   return typeof value === 'string' && (TASK_STATUSES as readonly string[]).includes(value)
 }
 

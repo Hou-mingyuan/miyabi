@@ -16,6 +16,7 @@ import { toast } from 'sonner'
 import { describeApiError } from '@/api/client'
 import { useLibraryMovie } from '@/api/library'
 import { refreshCardBadges } from '@/api/history'
+import { movieLabels } from '@/api/metadata'
 import { savePlaybackProgress, usePlayQualities } from '@/api/play'
 import type { Playback, PlaybackResume } from '@/api/play'
 import { useMovieSubtitles } from '@/api/subtitles'
@@ -46,10 +47,12 @@ function progressToastID(movieID: number, fileID: string) {
 
 export function LibraryPlayerBody({
   movieId,
+  open,
   surfaceRef,
   playback
 }: {
   movieId: number
+  open: boolean
   surfaceRef: RefObject<HTMLDivElement | null>
   playback: UseQueryResult<Playback>
 }) {
@@ -82,13 +85,8 @@ export function LibraryPlayerBody({
   const subtitleOffset = offsetChoice ?? savedSettings?.subtitle_offset ?? 0
   const subtitleTracks = subtitles.data ?? []
 
-  const qualityOptions = useMemo(() => {
-    const options = [{ value: 'direct', label: '原画' }]
-    for (const item of qualities.data?.sources ?? []) {
-      options.push({ value: item.src, label: item.label })
-    }
-    return options
-  }, [qualities.data])
+  const directSource = playback.data?.sources?.find(item => item.type === 'video/mp4')
+  const originalSource = directSource ?? playback.data?.sources?.[0]
 
   // Wait for the rendition list before mounting when a non-original rendition is
   // restored, so we start on it instead of the original then remounting.
@@ -97,11 +95,22 @@ export function LibraryPlayerBody({
   const matchedSource = needsQualities
     ? qualities.data?.sources.find(item => item.label === effectiveLabel)
     : undefined
-  const originalSource =
-    playback.data?.sources?.find(item => item.label.startsWith('原画')) ??
-    playback.data?.sources?.[0]
   const source = matchedSource ?? originalSource
-  const qualityValue = matchedSource?.src ?? 'direct'
+  const qualityValue =
+    matchedSource?.src ??
+    (directSource ? 'direct' : (qualities.data?.sources?.[0]?.src ?? originalSource?.src ?? ''))
+  const qualityOptions = useMemo(() => {
+    const options = (qualities.data?.sources ?? []).map(item => ({
+      value: item.src,
+      label: item.label
+    }))
+    if (directSource) {
+      options.unshift({ value: 'direct', label: '原画' })
+    } else if (options.length === 0 && originalSource) {
+      options.push({ value: originalSource.src, label: originalSource.label })
+    }
+    return options
+  }, [directSource, originalSource, qualities.data])
   // Persist the rendition only once the list resolved. A saved rendition the
   // list no longer offers is replaced by the original, so later opens stop
   // waiting for the list. While the list is pending or failed, omit it so the
@@ -110,7 +119,9 @@ export function LibraryPlayerBody({
     ? qualities.data
       ? (matchedSource?.label ?? 'direct')
       : undefined
-    : 'direct'
+    : directSource
+      ? 'direct'
+      : (originalSource?.label ?? 'direct')
 
   const handleQualityChange = (value: string) => {
     if (value === qualityValue) return
@@ -142,13 +153,22 @@ export function LibraryPlayerBody({
     if (next) setSelectedLabel(next.label)
   }
   const error = playback.isError
+  const playerReady = !!source && !error && !waitingQuality
+  const focusedOnOpen = useRef(false)
 
   // The player mounts only after the playback source resolves; move focus onto
   // it so keyboard shortcuts work immediately instead of staying on the dialog.
   useEffect(() => {
-    if (!source || error) return
-    surfaceRef.current?.querySelector<HTMLElement>('.media-skin')?.focus({ preventScroll: true })
-  }, [source, error, surfaceRef])
+    if (!open) {
+      focusedOnOpen.current = false
+      return
+    }
+    if (!playerReady || focusedOnOpen.current) return
+    const skin = surfaceRef.current?.querySelector<HTMLElement>('[data-player-focus]')
+    if (!skin) return
+    focusedOnOpen.current = true
+    skin.focus({ preventScroll: true })
+  }, [open, playerReady, surfaceRef])
 
   const title = detail.data?.title || detail.data?.code || '播放'
   const hls = source?.type.includes('mpegurl') ?? false
@@ -158,13 +178,14 @@ export function LibraryPlayerBody({
       <div
         ref={surfaceRef}
         tabIndex={-1}
-        className="relative flex min-w-0 flex-1 items-center justify-center bg-black outline-none"
+        className="relative flex aspect-video max-h-[55%] w-full shrink-0 items-center justify-center bg-black outline-none lg:aspect-auto lg:max-h-none lg:min-h-0 lg:w-auto lg:min-w-0 lg:flex-1"
       >
-        {source && !error && !waitingQuality ? (
+        {playerReady ? (
           <I18nProvider locale="zh-CN">
             <VideoPlayer title={title}>
               <VideoSkin
-                className="aspect-video w-full [font-family:var(--font-sans)] [--media-font-family:var(--font-sans)]"
+                data-player-focus=""
+                className="aspect-video max-h-full w-full [font-family:var(--font-sans)] [--media-font-family:var(--font-sans)]"
                 qualityOptions={qualityOptions}
                 qualityValue={qualityValue}
                 onQualityChange={handleQualityChange}
@@ -205,6 +226,7 @@ export function LibraryPlayerBody({
               ) : null}
               <PlaybackSync
                 movieId={movieId}
+                open={open}
                 fileID={playback.data?.file_id}
                 resume={playback.data?.resume}
                 sourceKey={qualityValue}
@@ -232,7 +254,7 @@ export function LibraryPlayerBody({
         )}
       </div>
       <aside
-        className="scroll-fade-y min-w-0 shrink-0 overflow-y-auto border-t bg-background p-5 lg:w-[26rem] lg:border-t-0 lg:border-l"
+        className="scroll-fade-y min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain border-t bg-background p-5 lg:w-[26rem] lg:flex-none lg:border-t-0 lg:border-l"
       >
         <MovieInfo movieId={movieId} />
       </aside>
@@ -242,6 +264,7 @@ export function LibraryPlayerBody({
 
 function PlaybackSync({
   movieId,
+  open,
   fileID,
   resume,
   sourceKey,
@@ -252,6 +275,7 @@ function PlaybackSync({
   pendingSeekRef
 }: {
   movieId: number
+  open: boolean
   fileID?: string
   resume?: PlaybackResume
   sourceKey: string
@@ -267,6 +291,11 @@ function PlaybackSync({
   // currentTime no longer re-renders this component on every frame. Only the
   // low-frequency paused/duration/rate values are subscribed.
   const player = usePlayer()
+  // Pause before the dialog's exit animation starts so video decoding does not
+  // compete with the closing transition.
+  useEffect(() => {
+    if (!open) player.pause()
+  }, [open, player])
   const paused = usePlayer(state => state.paused)
   const duration = usePlayer(state => state.duration)
   const playbackRate = usePlayer(state => state.playbackRate)
@@ -513,8 +542,8 @@ function MovieInfo({ movieId }: { movieId: number }) {
 
       <MovieStats movie={movie} />
 
-      <InfoRow label="厂商">{movie.maker?.name || '暂无'}</InfoRow>
-      <InfoRow label="系列">{movie.series?.name || '暂无'}</InfoRow>
+      <InfoRow label={movieLabels.maker}>{movie.maker?.name || movieLabels.empty}</InfoRow>
+      <InfoRow label="系列">{movie.series?.name || movieLabels.empty}</InfoRow>
 
       <InfoRow label="演员">
         {movie.actors.length > 0 ? (
@@ -530,7 +559,7 @@ function MovieInfo({ movieId }: { movieId: number }) {
             ))}
           </span>
         ) : (
-          <span className="text-muted-foreground">暂无</span>
+          <span className="text-muted-foreground">{movieLabels.empty}</span>
         )}
       </InfoRow>
 
@@ -544,7 +573,7 @@ function MovieInfo({ movieId }: { movieId: number }) {
             ))}
           </span>
         ) : (
-          <span className="text-muted-foreground">暂无</span>
+          <span className="text-muted-foreground">{movieLabels.empty}</span>
         )}
       </InfoRow>
 

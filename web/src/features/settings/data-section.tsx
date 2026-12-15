@@ -67,6 +67,7 @@ export function DataSection() {
           variant="outline"
           size="icon"
           title="刷新统计"
+          aria-label="刷新统计"
           disabled={info.isFetching || refreshInfo.isPending || clearCache.isPending}
           onClick={() => refreshInfo.mutate()}
         >
@@ -82,12 +83,16 @@ export function DataSection() {
           </span>
         )}
       </SettingRow>
-      <SettingRow title="运行日志" description={logs.data?.path ?? '正在读取日志路径…'}>
+      <SettingRow
+        title="运行日志"
+        description={logs.data?.path ?? (logs.isPending ? '正在读取日志路径…' : '无法读取日志路径')}
+      >
         <Button
           type="button"
           variant="outline"
           size="icon"
           title="刷新日志"
+          aria-label="刷新日志"
           disabled={logs.isFetching}
           onClick={() => void logs.refetch()}
         >

@@ -49,6 +49,49 @@ func TestConstructorRestoresExportConfigAndInjectsScanScheduler(t *testing.T) {
 	}
 }
 
+func TestUpdateConfigCancelsRewriteBeforeWaitingForExportLock(t *testing.T) {
+	ctx := t.Context()
+	store, err := database.Open(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	cfg := Config{LocalDir: t.TempDir(), PublicURL: "http://original.example"}
+	mgr := export.NewManager(export.Config{})
+	svc, err := NewService(ctx, store.Client, cfg, Dependencies{ExportManager: mgr})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+	previous, cancel := context.WithCancel(ctx)
+	defer cancel()
+	svc.rewriteCancel = cancel
+	locked := make(chan struct{})
+	released := make(chan error, 1)
+	go func() {
+		released <- mgr.WithConfig(func(export.Config) error {
+			close(locked)
+			select {
+			case <-previous.Done():
+				return nil
+			case <-time.After(3 * time.Second):
+				return context.DeadlineExceeded
+			}
+		})
+	}()
+	<-locked
+	if err := svc.UpdateConfig(ctx, cfg); err != nil || previous.Err() != nil {
+		t.Fatalf("unchanged export interrupted rewrite: %v", err)
+	}
+	cfg.PublicURL = "http://latest.example"
+	if err := svc.UpdateConfig(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-released; err != nil || mgr.Config().PublicURL != cfg.PublicURL {
+		t.Fatalf("rewrite was not canceled before updating export config: %v", err)
+	}
+}
+
 func TestSwitchLocalDirectoryRewritesSTRMWithoutChangingPublicURL(t *testing.T) {
 	ctx := t.Context()
 	store, err := database.Open(ctx, t.TempDir())
@@ -135,6 +178,17 @@ func TestEmbyConfig_Normalize(t *testing.T) {
 	}
 
 	// Disabled does not require URL or key
+	for _, address := range []string{"ftp://example.org", "http://:8096", "example.org"} {
+		invalid := cfg
+		invalid.ServerURL = address
+		if err := invalid.Normalize(); err == nil {
+			t.Errorf("save accepted invalid address %q", address)
+		}
+		invalid.Enabled = false
+		if _, err := new(Service).Test(t.Context(), invalid); err == nil {
+			t.Errorf("test accepted invalid address %q", address)
+		}
+	}
 	disabled := Config{Enabled: false}
 	if err := disabled.Normalize(); err != nil {
 		t.Errorf("expected no error for disabled config, got %v", err)
@@ -142,6 +196,20 @@ func TestEmbyConfig_Normalize(t *testing.T) {
 }
 
 func TestEmbyService_TranslatePath(t *testing.T) {
+	root, err := filepath.Abs("data/emby")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := translatePath(root, "data/emby", "/media/"); got != "/media" {
+		t.Errorf("mapped root = %q", got)
+	}
+	if got := translatePath("data/emby/movie", root, "/"); got != "/movie" {
+		t.Errorf("mapped relative file = %q", got)
+	}
+	if filepath.Separator == '\\' && translatePath(`D:\movies\file`, `C:\movies`, "/media") != "" {
+		t.Error("mapped a file from another volume")
+	}
+
 	// Standard relative inside localDir
 	got := translatePath("/app/data/emby/IPX/IPX-123", "/app/data/emby", "/media")
 	if got != "/media/IPX/IPX-123" {

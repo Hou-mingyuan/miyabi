@@ -1,12 +1,10 @@
 import {
   keepPreviousData,
-  queryOptions,
   useMutation,
   useQuery,
   useQueryClient,
   type QueryClient
 } from '@tanstack/react-query'
-import { toast } from 'sonner'
 
 import { actorKeys, SUBSCRIPTION_PAGE_SIZE, subscriptionKeys, type SubscriptionKind } from './keys'
 import { apiDelete, apiGet, apiPost } from './client'
@@ -45,6 +43,8 @@ export type SubscriptionTarget = {
   id: number
   kind: SubscriptionKind
   target_id: string
+  title?: string
+  cover?: string
   origin_id?: number
   status: SubscriptionStatus
 }
@@ -64,7 +64,8 @@ function indexTargets(targets: SubscriptionTarget[]) {
   for (const item of targets) {
     map.set(item.target_id, item)
   }
-  return { list: targets, map }
+  // Optimistic follows belong in the button lookup, but have no feed yet.
+  return { list: targets.filter(item => item.id > 0), map }
 }
 
 export function useSubscriptionTargets(kind?: SubscriptionKind) {
@@ -81,21 +82,13 @@ export function useSubscriptionTargets(kind?: SubscriptionKind) {
   })
 }
 
-export function subscriptionListOptions(
-  kind: SubscriptionKind,
-  page = 1,
-  limit = SUBSCRIPTION_PAGE_SIZE
-) {
-  return queryOptions({
+export function useSubscriptions(kind: SubscriptionKind, page = 1, limit = SUBSCRIPTION_PAGE_SIZE) {
+  return useQuery({
     ...listOptions,
     queryKey: subscriptionKeys.list(kind, page, limit),
     queryFn: ({ signal }) =>
       apiGet<SubscriptionItem[]>('/api/subscriptions', { kind, page, limit }, signal)
   })
-}
-
-export function useSubscriptions(kind: SubscriptionKind, page = 1, limit = SUBSCRIPTION_PAGE_SIZE) {
-  return useQuery(subscriptionListOptions(kind, page, limit))
 }
 
 export function useSubscription(kind: SubscriptionKind, targetID: string) {
@@ -106,19 +99,15 @@ export function useSubscription(kind: SubscriptionKind, targetID: string) {
   }
 }
 
-export function actorFeedOptions(actorID: number | null, page = 1) {
+export function useActorFeed(actorID: number | null, page = 1) {
   const url = actorID
     ? `/api/subscriptions/actors/${actorID}/feed`
     : '/api/subscriptions/actors/feed'
-  return queryOptions({
+  return useQuery({
     ...listOptions,
     queryKey: subscriptionKeys.feed(actorID, page),
     queryFn: ({ signal }) => apiGet<ActorFeedPage>(url, { page }, signal)
   })
-}
-
-export function useActorFeed(actorID: number | null, page = 1) {
-  return useQuery(actorFeedOptions(actorID, page))
 }
 
 function restoreTargets(queryClient: QueryClient, previous: SubscriptionTarget[] | undefined) {
@@ -132,6 +121,8 @@ function toTarget(item: SubscriptionItem): SubscriptionTarget {
     id: item.id,
     kind: item.kind,
     target_id: item.target_id,
+    title: item.title,
+    cover: item.cover,
     origin_id: item.origin_id,
     status: item.status
   }
@@ -181,18 +172,15 @@ export function useAddSubscription() {
       queryClient.setQueryData<SubscriptionTarget[]>(subscriptionKeys.targets('actor'), targets =>
         targets
           ? [
+              toTarget(item),
               ...targets.filter(
                 target => target.target_id !== item.target_id && target.target_id !== actorKey
-              ),
-              toTarget(item)
+              )
             ]
           : targets
       )
       await refreshActorLists(queryClient)
       invalidateFollowedActorCatalogs(queryClient)
-      toast.success(`已关注 ${item.title}`, {
-        description: '正在后台检查作品；之后每天检查一次。'
-      })
     },
     meta: { errorTitle: '关注失败' }
   })

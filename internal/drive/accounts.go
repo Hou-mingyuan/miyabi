@@ -33,16 +33,12 @@ func recordOf(row *ent.PanAccount) accountRecord {
 	if provider == "" {
 		provider = Provider115
 	}
-	mountProvider := provider
-	if provider == Provider115 {
-		mountProvider = ""
-	}
 	return accountRecord{
 		Provider: provider,
 		Tokens:   pan.Tokens{AccessToken: row.AccessToken, RefreshToken: row.RefreshToken, ExpiresAt: row.ExpiresAt},
 		Directory: mountRecord{
 			AccountID:        row.AccountID,
-			Provider:         mountProvider,
+			Provider:         provider,
 			LibraryDirectory: domain.LibraryDirectory{ID: row.DirectoryID, Name: row.DirectoryName, Path: row.DirectoryPath},
 		},
 	}
@@ -254,6 +250,23 @@ func (d *Drive) Mount(ctx context.Context, accountID string) (domain.LibrarySour
 	if err != nil {
 		return domain.LibrarySource{}, false, err
 	}
+	if record.Directory.ID == "" {
+		return domain.LibrarySource{}, false, nil
+	}
+	return record.Directory.source(), true, nil
+}
+
+// MountTx returns the stored library source of an account within an existing
+// database transaction, avoiding a second connection while a write tx is held.
+func (d *Drive) MountTx(ctx context.Context, tx *ent.Tx, accountID string) (domain.LibrarySource, bool, error) {
+	row, err := tx.PanAccount.Query().Where(panaccount.AccountIDEQ(accountID)).Only(ctx)
+	if err != nil {
+		if ent.IsNotFound(err) {
+			return domain.LibrarySource{}, false, nil
+		}
+		return domain.LibrarySource{}, false, err
+	}
+	record := recordOf(row)
 	if record.Directory.ID == "" {
 		return domain.LibrarySource{}, false, nil
 	}

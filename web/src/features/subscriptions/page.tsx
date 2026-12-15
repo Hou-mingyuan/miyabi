@@ -1,6 +1,8 @@
 import { Link } from '@tanstack/react-router'
+import { useEffect, useEffectEvent } from 'react'
 
-import { SUBSCRIPTION_PAGE_SIZE, useActorFeed, useSubscriptions } from '@/api/subscriptions'
+import { describeApiError } from '@/api/client'
+import { SUBSCRIPTION_PAGE_SIZE, useActorFeed, useSubscriptionTargets } from '@/api/subscriptions'
 import { AppPage } from '@/components/app-page'
 import { EmptyState } from '@/components/empty-state'
 import { ErrorState, InlineError } from '@/components/error-state'
@@ -10,45 +12,54 @@ import { MovieGridSkeleton } from '@/components/movie/movie-grid-skeleton'
 import { PageHeader } from '@/components/page-header'
 import { Button } from '@/components/ui/button'
 import { Skeleton } from '@/components/ui/skeleton'
-import { totalPages } from '@/lib/pagination'
+import { useListPagination } from '@/hooks/use-list-pagination'
 import { DiscoverMovieCard } from '@/features/discover/movie-card'
 import { ActorStrip } from './actor-strip'
 
 import type { SubscriptionsSearch } from './search'
 
-// The API caps a page at 100; every followed actor fits in one strip.
-const ACTOR_LIMIT = 100
+type SearchChange = (search: SubscriptionsSearch, options?: { replace?: boolean }) => void
 
 export function SubscriptionsPage({
   search,
   onSearchChange
 }: {
   search: SubscriptionsSearch
-  onSearchChange: (search: SubscriptionsSearch) => void
+  onSearchChange: SearchChange
 }) {
-  const page = search.page ?? 1
-  const actors = useSubscriptions('actor', 1, ACTOR_LIMIT)
-  // Open on the first followed actor's works; the strip keeps that actor
-  // active until another one is picked.
-  const selectedID = search.actorID ?? actors.data?.[0]?.id ?? null
-  const feed = useActorFeed(selectedID, page)
-  const feedItems = feed.data?.items ?? []
-  const pageCount = totalPages(feed.data?.total, feed.data?.limit ?? SUBSCRIPTION_PAGE_SIZE)
+  const actors = useSubscriptionTargets('actor')
+  const list = actors.data?.list ?? []
+  const selected = list.find(actor => actor.id === search.actorID) ?? list[0]
+  const invalidActor = search.actorID !== undefined && search.actorID !== selected?.id
+  const resetSearch = useEffectEvent(() => onSearchChange({}, { replace: true }))
+  useEffect(() => {
+    if (invalidActor && actors.isSuccess && !actors.isFetching) resetSearch()
+  }, [invalidActor, actors.isSuccess, actors.isFetching])
 
   return (
     <AppPage>
-      <PageHeader title="关注" description="追踪演员作品" />
+      <PageHeader
+        title="关注"
+        description={
+          selected ? (
+            <>
+              <span className="sm:hidden">{selected.title || selected.target_id}</span>
+              <span className="hidden sm:inline">追踪演员作品</span>
+            </>
+          ) : '追踪演员作品'
+        }
+      />
       {actors.isPending ? (
-        <div className="flex gap-4 overflow-hidden pb-2">
+        <div className="flex gap-4 overflow-hidden p-1.5">
           {Array.from({ length: 8 }, (_, index) => (
             <Skeleton key={index} className="size-14 shrink-0 rounded-full" />
           ))}
         </div>
-      ) : actors.isError ? (
+      ) : actors.isError && !selected ? (
         <InlineError onRetry={() => void actors.refetch()} retrying={actors.isFetching}>
-          关注的演员加载失败
+          {describeApiError(actors.error)}
         </InlineError>
-      ) : actors.data.length === 0 ? (
+      ) : !selected ? (
         <EmptyState
           title="还没有关注演员，在「演员」详情页进行关注"
           actions={
@@ -59,57 +70,76 @@ export function SubscriptionsPage({
         />
       ) : (
         <>
+          {actors.isError ? (
+            <InlineError onRetry={() => void actors.refetch()} retrying={actors.isFetching}>
+              {describeApiError(actors.error)}
+            </InlineError>
+          ) : null}
           <ActorStrip
-            actors={actors.data}
-            selectedID={selectedID}
-            onSelect={id => onSearchChange({ actorID: id ?? undefined })}
+            actors={list}
+            selectedID={selected.id}
+            onSelect={actorID => onSearchChange({ actorID })}
           />
-          {feed.isPending ? (
-            <MovieGridSkeleton count={SUBSCRIPTION_PAGE_SIZE} />
-          ) : feed.isError && feedItems.length === 0 ? (
-            <ErrorState
-              message="无法读取演员作品，请检查后端服务后重试"
-              onRetry={() => void feed.refetch()}
-              retrying={feed.isFetching}
-            />
-          ) : feedItems.length === 0 ? (
-            <EmptyState
-              title={selectedID === null ? '关注的演员暂时没有作品' : '这位演员暂时没有作品'}
-            />
-          ) : (
-            <>
-              {feed.isError ? (
-                <InlineError onRetry={() => void feed.refetch()} retrying={feed.isFetching}>
-                  演员作品刷新失败
-                </InlineError>
-              ) : null}
-              <MovieGridLayout>
-                {feedItems.map(item => (
-                  <DiscoverMovieCard
-                    key={item.id}
-                    movie={{
-                      id: item.target_id,
-                      code: item.code,
-                      title: item.title,
-                      cover: item.cover,
-                      rating: 0,
-                      release_date: item.release_date ?? ''
-                    }}
-                  />
-                ))}
-              </MovieGridLayout>
-              <ListPagination
-                page={page}
-                totalPages={pageCount}
-                disabled={feed.isFetching}
-                onPageChange={next =>
-                  onSearchChange({ ...search, page: next > 1 ? next : undefined })
-                }
-              />
-            </>
-          )}
+          <ActorFeed
+            key={selected.id}
+            actorID={selected.id}
+            page={invalidActor ? 1 : search.page ?? 1}
+            onSearchChange={onSearchChange}
+          />
         </>
       )}
     </AppPage>
+  )
+}
+
+// A new actor gets a fresh query observer. Only pagination keeps previous data.
+function ActorFeed({
+  actorID,
+  page,
+  onSearchChange
+}: {
+  actorID: number
+  page: number
+  onSearchChange: SearchChange
+}) {
+  const feed = useActorFeed(actorID, page)
+  const items = feed.data?.items ?? []
+  const pagination = useListPagination(page, feed.data, feed, (next, options) =>
+    onSearchChange({ actorID, page: next > 1 ? next : undefined }, options)
+  )
+  if (feed.isPending) return <MovieGridSkeleton count={SUBSCRIPTION_PAGE_SIZE} />
+  if (feed.isError && items.length === 0) {
+    return (
+      <ErrorState
+        message={describeApiError(feed.error)}
+        onRetry={() => void feed.refetch()}
+        retrying={feed.isFetching}
+      />
+    )
+  }
+  if (items.length === 0 && page === 1) return <EmptyState title="这位演员暂时没有作品" />
+  return (
+    <>
+      {feed.isError ? (
+        <InlineError onRetry={() => void feed.refetch()} retrying={feed.isFetching}>
+          {describeApiError(feed.error)}
+        </InlineError>
+      ) : null}
+      <MovieGridLayout>
+        {items.map(item => (
+          <DiscoverMovieCard
+            key={item.id}
+            movie={{
+              id: item.target_id,
+              code: item.code,
+              title: item.title,
+              cover: item.cover,
+              release_date: item.release_date ?? ''
+            }}
+          />
+        ))}
+      </MovieGridLayout>
+      <ListPagination {...pagination} />
+    </>
   )
 }

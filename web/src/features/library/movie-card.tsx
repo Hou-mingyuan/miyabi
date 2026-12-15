@@ -1,5 +1,5 @@
 import { PlayIcon } from 'lucide-react'
-import { memo } from 'react'
+import { memo, useState } from 'react'
 
 import { MovieCard, MovieCoverCaption, MovieRatingPill } from '@/components/movie'
 import { LibraryMovieBadges } from '@/components/movie/movie-badges'
@@ -19,6 +19,7 @@ export type LibraryMovieCardData = {
   rating: number
   actors: Array<{ name: string }>
   source?: string
+  file_sources?: string[]
   has_subtitle?: boolean
   has_uncensored?: boolean
   has_cracked?: boolean
@@ -36,6 +37,7 @@ export function LibraryMovieCardView({
   onPlay?: (movieID: number) => void
   progress?: number
 }) {
+  const [menu, setMenu] = useState<'open' | 'closed' | null>(null)
   const title = movie.title || movie.code
   const actors = movie.actors
     .map(actor => actor.name)
@@ -43,13 +45,21 @@ export function LibraryMovieCardView({
     .join(' / ')
 
   return (
-    <ContextMenu>
+    <ContextMenu
+      onOpenChange={open => {
+        if (open) setMenu('open')
+      }}
+      onOpenChangeComplete={open => {
+        if (!open) setMenu('closed')
+      }}
+    >
       <ContextMenuTrigger className="block h-full min-w-0">
         <div
           role="button"
           tabIndex={0}
           className="group relative block h-full min-w-0 cursor-pointer rounded-2xl outline-ring"
-          onFocus={preloadLibraryPlayer}
+          onFocus={onPlay && preloadLibraryPlayer}
+          onMouseEnter={onPlay && preloadLibraryPlayer}
           onClick={() => onPlay?.(movie.id)}
           onKeyDown={activateOnKeyDown}
         >
@@ -64,7 +74,7 @@ export function LibraryMovieCardView({
             coverOverlay={
               <>
                 <MovieRatingPill rating={movie.rating} />
-                <MovieCoverCaption title={title} subtitle={actors || '暂无'}>
+                <MovieCoverCaption title={title} subtitle={actors || 'N/A'}>
                   {progress !== undefined ? (
                     <div className="mt-1.5 h-1 overflow-hidden rounded-full bg-cover-track">
                       <div
@@ -77,14 +87,21 @@ export function LibraryMovieCardView({
               </>
             }
           />
-          <span className="pointer-events-none absolute inset-0 grid place-items-center opacity-0 transition-opacity group-hover:opacity-100">
+          <span className="pointer-events-none absolute inset-0 grid place-items-center opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100">
             <span className="grid size-12 place-items-center rounded-full bg-cover-play text-cover-play-foreground">
               <PlayIcon className="size-6 fill-current" />
             </span>
           </span>
         </div>
       </ContextMenuTrigger>
-      <LibraryMovieActions movie={movie} />
+      {menu && (
+        <LibraryMovieActions
+          key={movie.id}
+          movie={movie}
+          menuOpen={menu === 'open'}
+          onIdle={() => setMenu(null)}
+        />
+      )}
     </ContextMenu>
   )
 }

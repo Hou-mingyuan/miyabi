@@ -96,7 +96,7 @@ var (
 		{Name: "url", Type: field.TypeString},
 		{Name: "role", Type: field.TypeString, Default: ""},
 		{Name: "position", Type: field.TypeInt, Default: 0},
-		{Name: "actor_profile_images", Type: field.TypeInt, Nullable: true},
+		{Name: "actor_profile_images", Type: field.TypeInt},
 	}
 	// ActorImagesTable holds the schema information for the "actor_images" table.
 	ActorImagesTable = &schema.Table{
@@ -108,7 +108,7 @@ var (
 				Symbol:     "actor_images_actor_profiles_images",
 				Columns:    []*schema.Column{ActorImagesColumns[8]},
 				RefColumns: []*schema.Column{ActorProfilesColumns[0]},
-				OnDelete:   schema.SetNull,
+				OnDelete:   schema.Cascade,
 			},
 		},
 		Indexes: []*schema.Index{
@@ -210,7 +210,7 @@ var (
 		{Name: "id", Type: field.TypeInt, Increment: true},
 		{Name: "created_at", Type: field.TypeTime},
 		{Name: "updated_at", Type: field.TypeTime},
-		{Name: "file_id", Type: field.TypeString, Unique: true},
+		{Name: "file_id", Type: field.TypeString},
 		{Name: "is_folder", Type: field.TypeBool, Default: false},
 		{Name: "pick_code", Type: field.TypeString, Default: ""},
 		{Name: "sha1", Type: field.TypeString, Default: ""},
@@ -239,6 +239,16 @@ var (
 			},
 		},
 		Indexes: []*schema.Index{
+			{
+				Name:    "file_account_id_file_id",
+				Unique:  true,
+				Columns: []*schema.Column{FilesColumns[10], FilesColumns[3]},
+			},
+			{
+				Name:    "file_file_id",
+				Unique:  false,
+				Columns: []*schema.Column{FilesColumns[3]},
+			},
 			{
 				Name:    "file_account_id_root_id_scan_id",
 				Unique:  false,
@@ -471,6 +481,7 @@ var (
 		{Name: "updated_at", Type: field.TypeTime},
 		{Name: "kind", Type: field.TypeEnum, Enums: []string{"movie", "actor"}, Default: "movie"},
 		{Name: "target_id", Type: field.TypeString},
+		{Name: "source", Type: field.TypeString, Default: ""},
 		{Name: "work_key", Type: field.TypeString, Nullable: true},
 		{Name: "fanza_id", Type: field.TypeString, Default: ""},
 		{Name: "javdb_id", Type: field.TypeString, Default: ""},
@@ -505,22 +516,22 @@ var (
 			{
 				Name:    "subscription_kind_work_key",
 				Unique:  true,
-				Columns: []*schema.Column{SubscriptionsColumns[3], SubscriptionsColumns[5]},
+				Columns: []*schema.Column{SubscriptionsColumns[3], SubscriptionsColumns[6]},
 			},
 			{
 				Name:    "subscription_status_next_check_at",
 				Unique:  false,
-				Columns: []*schema.Column{SubscriptionsColumns[13], SubscriptionsColumns[15]},
+				Columns: []*schema.Column{SubscriptionsColumns[14], SubscriptionsColumns[16]},
 			},
 			{
 				Name:    "subscription_kind_release_date_id",
 				Unique:  false,
-				Columns: []*schema.Column{SubscriptionsColumns[3], SubscriptionsColumns[11], SubscriptionsColumns[0]},
+				Columns: []*schema.Column{SubscriptionsColumns[3], SubscriptionsColumns[12], SubscriptionsColumns[0]},
 			},
 			{
 				Name:    "subscription_origin_id_release_date_id",
 				Unique:  false,
-				Columns: []*schema.Column{SubscriptionsColumns[12], SubscriptionsColumns[11], SubscriptionsColumns[0]},
+				Columns: []*schema.Column{SubscriptionsColumns[13], SubscriptionsColumns[12], SubscriptionsColumns[0]},
 			},
 		},
 	}

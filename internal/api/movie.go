@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"golang.org/x/sync/singleflight"
@@ -23,7 +24,6 @@ type LibraryManager interface {
 	Preview(context.Context, int, int) (domain.ImageCandidate, error)
 	StartScan(context.Context) (domain.TaskInfo, error)
 	StartRebuild(context.Context) (domain.TaskInfo, error)
-	StartIncrementalSync(context.Context) (int, error)
 	PendingCount(context.Context) (int, error)
 	RescrapeMovie(context.Context, int, string) (domain.TaskInfo, error)
 	RescrapeFailed(context.Context) (created, reused, skipped int, err error)
@@ -59,7 +59,7 @@ func libraryRebuildHandler(library LibraryManager) gin.HandlerFunc {
 func libraryScrapeFailedHandler(library LibraryManager) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		created, reused, skipped, err := library.RescrapeFailed(c.Request.Context())
-		respond(c, gin.H{"created": created, "reused": reused, "skipped": skipped}, err)
+		accepted(c, gin.H{"created": created, "reused": reused, "skipped": skipped}, err)
 	}
 }
 
@@ -149,7 +149,7 @@ func libraryMovieHandler(library LibraryManager, discover CatalogueManager) gin.
 	}
 }
 
-var errPreviewWidth = errors.New("preview width must be 320 or 480")
+var errPreviewWidth = errors.New("预览图宽度仅支持 320 或 480")
 
 // previewWidth maps the requested preview variant to a width; zero means the
 // original image.
@@ -191,9 +191,11 @@ func libraryPreviewHandler(library LibraryManager, metadata MetadataManager, ima
 		}
 		// Concurrent requesters share one provider fetch, and resized variants are
 		// cached on disk. A caller that leaves must not cancel the shared work.
-		fetchCtx := context.WithoutCancel(c.Request.Context())
+		ctx := c.Request.Context()
 		key := candidate.Provider + "\x00" + mediaimage.ThumbnailKey(candidate.URL, width)
-		value, err, _ := requests.Do(key, func() (any, error) {
+		ready := requests.DoChan(key, func() (any, error) {
+			fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			defer cancel()
 			if width <= 0 {
 				return metadata.Image(fetchCtx, candidate)
 			}
@@ -203,12 +205,17 @@ func libraryPreviewHandler(library LibraryManager, metadata MetadataManager, ima
 				return metadata.Image(ctx, request)
 			})
 		})
-		if err != nil {
-			c.Error(err)
-			return
+		select {
+		case <-ctx.Done():
+			c.Error(ctx.Err())
+		case result := <-ready:
+			if result.Err != nil {
+				c.Error(result.Err)
+				return
+			}
+			media := result.Val.(domain.Media)
+			writeCachedImage(c, media.Body, media.ContentType, 3600)
 		}
-		media, _ := value.(domain.Media)
-		writeCachedImage(c, media.Body, media.ContentType, 3600)
 	}
 }
 
@@ -229,7 +236,7 @@ func libraryArtworkHandler(artwork ArtworkReader) gin.HandlerFunc {
 			c.Error(err)
 			return
 		}
-		c.Header("Cache-Control", "public, max-age=31536000, immutable")
+		c.Header("Cache-Control", "private, max-age=31536000, immutable")
 		c.Data(http.StatusOK, "image/jpeg", body)
 	}
 }

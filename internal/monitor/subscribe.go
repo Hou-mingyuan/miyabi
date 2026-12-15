@@ -3,6 +3,7 @@ package monitor
 import (
 	"context"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/ppxb/miyabi/internal/codeid"
@@ -11,6 +12,8 @@ import (
 	"github.com/ppxb/miyabi/internal/ent/actorwork"
 	"github.com/ppxb/miyabi/internal/ent/subscription"
 )
+
+const subscriptionBatchSize = 500
 
 type AddMovieOptions struct {
 	// OriginID marks a subscription spawned by an actor subscription.
@@ -32,7 +35,7 @@ func (service *Service) addMovie(ctx context.Context, summary domain.MovieSummar
 		return Item{}, err
 	}
 	if found {
-		if opts.Source == "fanza" && workKey != "" && !isFanzaRow(existing, workKey) {
+		if opts.Source == "fanza" && workKey != "" && existing.Source != "fanza" {
 			return service.applyFanzaData(ctx, existing, summary, workKey)
 		}
 		return subscriptionItem(existing), nil
@@ -40,24 +43,22 @@ func (service *Service) addMovie(ctx context.Context, summary domain.MovieSummar
 	return service.createMovie(ctx, summary, opts)
 }
 
-// promoteFanza updates an existing JavDB row when FANZA later lists the same
-// work, including works the cursor already marked seen. It never creates a
-// row, so a work the user removed from the feed stays removed.
-func (service *Service) promoteFanza(ctx context.Context, movie domain.Movie) error {
-	workKey := codeid.Normalize(movie.Code)
-	if workKey == "" {
-		return nil
+func loadMovieRows(ctx context.Context, client *ent.SubscriptionClient, keys, targets []string) (map[string]*ent.Subscription, map[string]*ent.Subscription, error) {
+	rows, err := client.Query().Where(subscription.KindEQ(subscription.KindMovie),
+		subscription.Or(subscription.WorkKeyIn(keys...), subscription.TargetIDIn(targets...))).
+		Select(subscription.FieldID, subscription.FieldWorkKey, subscription.FieldTargetID, subscription.FieldSource).All(ctx)
+	if err != nil {
+		return nil, nil, err
 	}
-	existing, found, err := service.existingMovie(ctx, movie.ID, workKey)
-	if err != nil || !found {
-		return err
+	byKey := make(map[string]*ent.Subscription, len(rows))
+	byTarget := make(map[string]*ent.Subscription, len(rows))
+	for _, row := range rows {
+		if row.WorkKey != nil && *row.WorkKey != "" {
+			byKey[*row.WorkKey] = row
+		}
+		byTarget[row.TargetID] = row
 	}
-	if isFanzaRow(existing, workKey) {
-		return nil
-	}
-	summary := domain.MovieSummary{ID: movie.ID, Code: movie.Code, Title: movie.Title, Cover: movie.Cover, ReleaseDate: movie.ReleaseDate}
-	_, err = service.applyFanzaData(ctx, existing, summary, workKey)
-	return err
+	return byKey, byTarget, nil
 }
 
 func (service *Service) applyFanzaData(ctx context.Context, existing *ent.Subscription, summary domain.MovieSummary, workKey string) (Item, error) {
@@ -69,8 +70,19 @@ func (service *Service) applyFanzaData(ctx context.Context, existing *ent.Subscr
 	if err != nil {
 		return Item{}, fmt.Errorf("check FANZA target id for work %s: %w", workKey, err)
 	}
+	updated, err := updateFanzaFields(existing, summary, targetTaken).Save(ctx)
+	if err != nil {
+		return Item{}, fmt.Errorf("prefer FANZA data for work %s: %w", workKey, err)
+	}
+	return subscriptionItem(updated), nil
+}
+
+func updateFanzaFields(existing *ent.Subscription, summary domain.MovieSummary, targetTaken bool) *ent.SubscriptionUpdateOne {
 	// Prefer FANZA's fields but never replace known data with an empty value.
-	update := existing.Update()
+	update := existing.Update().SetSource("fanza")
+	if existing.WorkKey == nil || *existing.WorkKey == "" {
+		update.SetWorkKey(codeid.Normalize(summary.Code))
+	}
 	if summary.Code != "" {
 		update = update.SetCode(summary.Code)
 	}
@@ -86,27 +98,23 @@ func (service *Service) applyFanzaData(ctx context.Context, existing *ent.Subscr
 	if !targetTaken && summary.ID != "" {
 		update = update.SetTargetID(summary.ID)
 	}
-	updated, err := update.Save(ctx)
-	if err != nil {
-		return Item{}, fmt.Errorf("prefer FANZA data for work %s: %w", workKey, err)
-	}
-	return subscriptionItem(updated), nil
+	return update
 }
 
-func isFanzaRow(record *ent.Subscription, workKey string) bool {
-	return codeid.Normalize(record.TargetID) == workKey
+func movieCreate(client *ent.SubscriptionClient, summary domain.MovieSummary, workKey string, opts AddMovieOptions) *ent.SubscriptionCreate {
+	create := client.Create().
+		SetKind(subscription.KindMovie).SetTargetID(summary.ID).SetCode(summary.Code).
+		SetTitle(summary.Title).SetCover(summary.Cover).SetReleaseDate(summary.ReleaseDate).
+		SetSource(opts.Source).SetNillableOriginID(opts.OriginID)
+	if workKey != "" {
+		create.SetWorkKey(workKey)
+	}
+	return create
 }
 
 func (service *Service) createMovie(ctx context.Context, summary domain.MovieSummary, opts AddMovieOptions) (Item, error) {
 	workKey := codeid.Normalize(summary.Code)
-	create := service.database.Subscription.Create().
-		SetKind(subscription.KindMovie).SetTargetID(summary.ID).SetCode(summary.Code).
-		SetTitle(summary.Title).SetCover(summary.Cover).SetReleaseDate(summary.ReleaseDate).
-		SetNillableOriginID(opts.OriginID)
-	if workKey != "" {
-		create.SetWorkKey(workKey)
-	}
-	record, err := create.Save(ctx)
+	record, err := movieCreate(service.database.Subscription, summary, workKey, opts).Save(ctx)
 	if err != nil {
 		if ent.IsConstraintError(err) {
 			// Lost a race with a concurrent add; query the existing row once.
@@ -116,7 +124,10 @@ func (service *Service) createMovie(ctx context.Context, summary domain.MovieSum
 		}
 		return Item{}, fmt.Errorf("create movie subscription: %w", err)
 	}
-	service.tasks.NotifyMonitorChanged()
+	// Actor checks publish the entire result after their transaction commits.
+	if opts.OriginID == nil {
+		service.tasks.NotifyMonitorChanged()
+	}
 	return subscriptionItem(record), nil
 }
 
@@ -156,25 +167,25 @@ func (service *Service) Update(ctx context.Context, id int, opts UpdateOptions) 
 	if err != nil {
 		return Item{}, err
 	}
-	update := record.Update()
-	if opts.Status != nil {
-		status := subscription.Status(*opts.Status)
-		if record.Kind != subscription.KindActor || (status != subscription.StatusActive && status != subscription.StatusPaused) {
-			return Item{}, domain.E(domain.KindInvalid, "只有演员订阅可以暂停或恢复", nil)
+	if opts.Status == nil {
+		return subscriptionItem(record), nil
+	}
+	status := subscription.Status(*opts.Status)
+	if record.Kind != subscription.KindActor || (status != subscription.StatusActive && status != subscription.StatusPaused) {
+		return Item{}, domain.E(domain.KindInvalid, "只有演员订阅可以暂停或恢复", nil)
+	}
+	update := record.Update().SetStatus(status)
+	if status == subscription.StatusActive {
+		next := nextDaily(time.Now(), service.config(ctx).CheckTime)
+		cursor, err := decodeCursor(record.Cursor)
+		if err != nil {
+			return Item{}, fmt.Errorf("decode subscription %d cursor: %w", id, err)
 		}
-		update.SetStatus(status)
-		if status == subscription.StatusActive {
-			next := nextDaily(time.Now(), service.config(ctx).CheckTime)
-			cursor, err := decodeCursor(record.Cursor)
-			if err != nil {
-				return Item{}, fmt.Errorf("decode subscription %d cursor: %w", id, err)
-			}
-			if !cursor.Initialized {
-				// Paused before its first check: the baseline is still due now.
-				next = time.Now()
-			}
-			update.SetNextCheckAt(next).ClearError()
+		if !cursor.Initialized {
+			// Paused before its first check: the baseline is still due now.
+			next = time.Now()
 		}
+		update.SetNextCheckAt(next).ClearError()
 	}
 	updated, err := update.Save(ctx)
 	if err != nil {
@@ -190,13 +201,15 @@ func (service *Service) Update(ctx context.Context, id int, opts UpdateOptions) 
 // index lists it, or is deleted.
 func (service *Service) Remove(ctx context.Context, id int) error {
 	if err := ent.WithTx(ctx, service.database, func(tx *ent.Tx) error {
-		works, err := tx.Subscription.Query().Where(subscription.OriginIDEQ(id)).All(ctx)
+		works, err := tx.Subscription.Query().Where(subscription.OriginIDEQ(id)).
+			Select(subscription.FieldID, subscription.FieldWorkKey, subscription.FieldTargetID).All(ctx)
 		if err != nil {
 			return err
 		}
 		if len(works) > 0 {
 			others, err := tx.Subscription.Query().
-				Where(subscription.KindEQ(subscription.KindActor), subscription.IDNEQ(id)).All(ctx)
+				Where(subscription.KindEQ(subscription.KindActor), subscription.IDNEQ(id)).
+				Select(subscription.FieldID, subscription.FieldCursor).All(ctx)
 			if err != nil {
 				return err
 			}
@@ -232,10 +245,10 @@ func (service *Service) Remove(ctx context.Context, id int) error {
 				}
 			}
 			indexedByKey := make(map[string]int)
-			if len(workKeys) > 0 {
+			for keys := range slices.Chunk(workKeys, subscriptionBatchSize) {
 				indexed, err := tx.ActorWork.Query().
-					Where(actorwork.ActorSubscriptionIDNEQ(id), actorwork.MovieTargetIDIn(workKeys...)).
-					All(ctx)
+					Where(actorwork.ActorSubscriptionIDNEQ(id), actorwork.MovieTargetIDIn(keys...)).
+					Select(actorwork.FieldActorSubscriptionID, actorwork.FieldMovieTargetID).All(ctx)
 				if err != nil {
 					return fmt.Errorf("query actor work owners: %w", err)
 				}
@@ -245,21 +258,31 @@ func (service *Service) Remove(ctx context.Context, id int) error {
 					}
 				}
 			}
+			transfers := make(map[int][]int)
 			for _, work := range works {
 				owner, ok := indexedByKey[indexKey(work)]
 				if !ok {
 					// Older rows may predate the catalogue index; their cursor
 					// entries still identify another actor that saw the work.
+					owner, ok = cursorSeenBy[indexKey(work)]
+				}
+				if !ok {
 					owner, ok = cursorSeenBy[work.TargetID]
 				}
 				if ok {
-					err = tx.Subscription.UpdateOneID(work.ID).SetOriginID(owner).Exec(ctx)
-				} else {
-					err = tx.Subscription.DeleteOneID(work.ID).Exec(ctx)
+					transfers[owner] = append(transfers[owner], work.ID)
 				}
-				if err != nil {
-					return err
+			}
+			for owner, ids := range transfers {
+				for batch := range slices.Chunk(ids, subscriptionBatchSize) {
+					if err := tx.Subscription.Update().Where(subscription.IDIn(batch...)).SetOriginID(owner).Exec(ctx); err != nil {
+						return err
+					}
 				}
+			}
+			// The remaining rows have no other owner.
+			if _, err := tx.Subscription.Delete().Where(subscription.OriginIDEQ(id)).Exec(ctx); err != nil {
+				return err
 			}
 		}
 		if _, err := tx.ActorWork.Delete().Where(actorwork.ActorSubscriptionID(id)).Exec(ctx); err != nil {

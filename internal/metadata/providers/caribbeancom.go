@@ -40,11 +40,11 @@ func (s *Caribbeancom) Fetch(ctx context.Context, ref domain.MovieRef) (domain.M
 		return domain.MovieMetadata{}, metadata.ErrNotFound
 	}
 	siteID := strings.ReplaceAll(code, "_", "-")
-	body, err := s.get(ctx, s.base+"moviepages/"+url.PathEscape(siteID)+"/index.html")
+	body, err := s.getHTML(ctx, s.base+"moviepages/"+url.PathEscape(siteID)+"/index.html")
 	if err != nil {
 		return domain.MovieMetadata{}, err
 	}
-	return parseCaribbean(decodeHTML(body), s.base, code, siteID, "caribbeancom", "カリビアンコム")
+	return parseCaribbean(body, s.base, code, siteID, "caribbeancom", "カリビアンコム")
 }
 
 // parseCaribbean parses a moviepages page shared by caribbeancom and
@@ -201,8 +201,7 @@ func caribbeanCover(decoded, base, siteID string) string {
 }
 
 func caribbeanHost(host string) bool {
-	return host == "caribbeancom.com" || strings.HasSuffix(host, ".caribbeancom.com") ||
-		host == "caribbeancompr.com" || strings.HasSuffix(host, ".caribbeancompr.com")
+	return hostMatches(host, "caribbeancom.com", "caribbeancompr.com")
 }
 
 func caribbeanImage(base, ref string) string {

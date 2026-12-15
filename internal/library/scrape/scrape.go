@@ -2,6 +2,7 @@ package scrape
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"slices"
@@ -15,7 +16,6 @@ import (
 	"github.com/ppxb/miyabi/internal/ent"
 	"github.com/ppxb/miyabi/internal/ent/file"
 	"github.com/ppxb/miyabi/internal/ent/movie"
-	"github.com/ppxb/miyabi/internal/ent/predicate"
 	"github.com/ppxb/miyabi/internal/export"
 	mediaimage "github.com/ppxb/miyabi/internal/image"
 	"github.com/ppxb/miyabi/internal/nfo"
@@ -52,9 +52,10 @@ type MetadataSource interface {
 	Image(context.Context, domain.ImageCandidate) (domain.Media, error)
 }
 
-// Notifier reports committed library updates and queued follow-up work.
+// Notifier checks for pauses and reports committed library updates and follow-up work.
 // WakePool with no kinds wakes every worker.
 type Notifier interface {
+	Checkpoint(context.Context) error
 	NotifyLibraryChanged()
 	WakePool(...tasks.Kind)
 }
@@ -97,13 +98,6 @@ type Service struct {
 
 	exportMgr     *export.Manager
 	mediaNotifier export.MediaNotifier
-}
-
-func (service *Service) exportConfig() export.Config {
-	if service.exportMgr != nil {
-		return service.exportMgr.Config()
-	}
-	return export.Config{}
 }
 
 type Dependencies struct {
@@ -152,6 +146,13 @@ func (service *Service) begin(ctx context.Context, input MetadataPayload) (drive
 	return service.drive.OpenSource(ctx, input.Source)
 }
 
+func (service *Service) checkpoint(ctx context.Context) error {
+	if service.notifier != nil {
+		return service.notifier.Checkpoint(ctx)
+	}
+	return tasks.Checkpoint(ctx, service.db)
+}
+
 // Scrape runs one recoverable movie workflow: metadata, artwork, then export.
 func (service *Service) Scrape(ctx context.Context, job tasks.Job) error {
 	input, err := tasks.DecodePayload[Payload](job.Payload)
@@ -185,13 +186,13 @@ func (service *Service) Scrape(ctx context.Context, job tasks.Job) error {
 			return err
 		}
 	}
-	if err := tasks.Checkpoint(ctx, service.db); err != nil {
+	if err := service.checkpoint(ctx); err != nil {
 		return err
 	}
 	if err := service.prepareArtwork(ctx, job.ID, &input); err != nil {
 		return err
 	}
-	if err := tasks.Checkpoint(ctx, service.db); err != nil {
+	if err := service.checkpoint(ctx); err != nil {
 		return err
 	}
 	if local {
@@ -213,7 +214,7 @@ func (service *Service) Scrape(ctx context.Context, job tasks.Job) error {
 
 func (service *Service) prepareMetadata(ctx context.Context, commit func(func(*ent.Tx) error) error, taskID int, input *Payload) error {
 	record, err := service.db.Movie.Query().Where(movie.IDEQ(input.MovieID),
-		movie.HasFilesWith(movieFiles(input.Source))).Only(ctx)
+		movie.HasFilesWith(database.LibraryFiles(input.Source))).Only(ctx)
 	if err != nil {
 		return fmt.Errorf("load indexed movie for metadata: %w", err)
 	}
@@ -286,7 +287,7 @@ func (service *Service) Finished(ctx context.Context, tx *ent.Tx, job tasks.Job,
 	update := tx.Movie.Update().Where(
 		movie.IDEQ(input.MovieID),
 		movie.ManualCodeEQ(input.ManualCode),
-		movie.HasFilesWith(movieFiles(input.Source)),
+		movie.HasFilesWith(database.LibraryFiles(input.Source)),
 	)
 	if !input.Rebuild {
 		update.Where(movie.ScrapeStatusNEQ(movie.ScrapeStatusDone))
@@ -297,15 +298,6 @@ func (service *Service) Finished(ctx context.Context, tx *ent.Tx, job tasks.Job,
 	return tasks.ChangeLibrary, nil
 }
 
-// movieFiles scopes a movie's indexed files to the job's source. Local scans
-// index every directory under one shared root, unlike mounted 115 sources.
-func movieFiles(source domain.LibrarySource) predicate.File {
-	if source.AccountID == domain.LocalAccountID {
-		return file.AccountIDEQ(domain.LocalAccountID)
-	}
-	return database.LibraryFiles(source)
-}
-
 // MovieDirectory groups a movie's indexed videos with the current directory listing.
 type MovieDirectory struct {
 	ID       string
@@ -313,12 +305,9 @@ type MovieDirectory struct {
 	Files    []pan.File
 }
 
-// Directories returns all directories containing media files for the movie.
+// Directories lists a movie's media directories and verifies live video
+// positions when reusing a cached listing.
 func (service *Service) Directories(ctx context.Context, sess drive.Session, input MetadataPayload) ([]MovieDirectory, error) {
-	return service.movieDirectories(ctx, sess, input, false)
-}
-
-func (service *Service) movieDirectories(ctx context.Context, sess drive.Session, input MetadataPayload, refresh bool) ([]MovieDirectory, error) {
 	files, err := service.db.File.Query().Where(database.LibraryFiles(input.Source), file.MovieIDEQ(input.MovieID)).
 		Order(ent.Asc(file.FieldParentID), ent.Asc(file.FieldFileID)).All(ctx)
 	if err != nil {
@@ -331,13 +320,26 @@ func (service *Service) movieDirectories(ctx context.Context, sess drive.Session
 			break
 		}
 	}
+	resolvedDirs := make(map[string][]pan.File)
 	if hasFolder {
 		for _, entry := range files {
 			if !entry.IsFolder {
 				continue
 			}
-			if _, err := drive.ResolveFolder(ctx, sess, input.Source, input.MovieID, entry.FileID, entry.Path); err != nil {
+			resolved, err := drive.ResolveFolder(ctx, sess, input.Source, input.MovieID, entry)
+			if err != nil {
 				return nil, err
+			}
+			for _, f := range resolved {
+				resolvedDirs[f.ParentID] = append(resolvedDirs[f.ParentID], pan.File{
+					ID:         f.FileID,
+					ParentID:   f.ParentID,
+					Name:       f.Name,
+					Size:       f.Size,
+					PickCode:   f.PickCode,
+					SHA1:       f.Sha1,
+					UploadTime: f.UploadTime,
+				})
 			}
 		}
 		files, err = service.db.File.Query().
@@ -365,19 +367,30 @@ func (service *Service) movieDirectories(ctx context.Context, sess drive.Session
 	group.SetLimit(directoryListWorkers)
 	for i := range result {
 		directory := &result[i]
+		if resolved, ok := resolvedDirs[directory.ID]; ok && allVideosPresent(resolved, directory.VideoIDs) {
+			directory.Files = resolved
+			continue
+		}
 		group.Go(func() error {
-			files, cached, err := service.loadDirectoryEntries(groupCtx, sess, directory.ID, refresh)
+			files, cached, err := service.loadDirectoryEntries(groupCtx, sess, directory.ID, false)
 			if err != nil {
 				return fmt.Errorf("read metadata directory: %w", err)
 			}
 			if cached && !allVideosPresent(files, directory.VideoIDs) {
-				files, _, err = service.loadDirectoryEntries(groupCtx, sess, directory.ID, true)
+				files, cached, err = service.loadDirectoryEntries(groupCtx, sess, directory.ID, true)
 				if err != nil {
 					return fmt.Errorf("read metadata directory: %w", err)
 				}
 			}
 			if !allVideosPresent(files, directory.VideoIDs) {
 				return domain.E(domain.KindNotFound, "视频文件已删除或移动，请重新扫描", nil)
+			}
+			if cached {
+				verified, err := service.verifyCachedVideos(groupCtx, sess, directory.ID, directory.VideoIDs, files)
+				if err != nil {
+					return err
+				}
+				files = verified
 			}
 			directory.Files = files
 			return nil
@@ -387,6 +400,44 @@ func (service *Service) movieDirectories(ctx context.Context, sess drive.Session
 		return nil, err
 	}
 	return result, nil
+}
+
+// verifyCachedVideos checks each target video's live remote position via O(1)
+// SourceInfo instead of invalidating and re-listing a shared directory cache.
+func (service *Service) verifyCachedVideos(ctx context.Context, sess drive.Session, dirID string, videoIDs map[string]bool, cachedFiles []pan.File) ([]pan.File, error) {
+	live := make(map[string]pan.File, len(videoIDs))
+	for id := range videoIDs {
+		info, err := drive.SourceInfo(ctx, sess, id)
+		if err != nil {
+			if errors.Is(err, pan.ErrNotFound) || domain.IsKind(err, domain.KindNotFound) {
+				service.invalidateDirCache(sess, dirID)
+				return nil, domain.E(domain.KindNotFound, "视频文件已删除或移动，请重新扫描", err)
+			}
+			return nil, fmt.Errorf("verify video file: %w", err)
+		}
+		f := info.File
+		if f.IsDirectory || f.ParentID != dirID || !domain.IsVideo(f.Name) || f.Size < domain.MinVideoSize {
+			service.invalidateDirCache(sess, dirID)
+			return nil, domain.E(domain.KindNotFound, "视频文件已删除或移动，请重新扫描", nil)
+		}
+		live[id] = f
+	}
+	for i := range cachedFiles {
+		if updated, ok := live[cachedFiles[i].ID]; ok {
+			cachedFiles[i] = updated
+		}
+	}
+	return cachedFiles, nil
+}
+
+func (service *Service) invalidateDirCache(sess drive.Session, dirID string) {
+	key := dirID
+	if src := sess.Source(); src.AccountID != "" {
+		key = src.AccountID + ":" + dirID
+	}
+	service.dirMu.Lock()
+	delete(service.dirCache, key)
+	service.dirMu.Unlock()
 }
 
 func allVideosPresent(files []pan.File, videoIDs map[string]bool) bool {
@@ -400,12 +451,6 @@ func allVideosPresent(files []pan.File, videoIDs map[string]bool) bool {
 		}
 	}
 	return len(matched) == len(videoIDs)
-}
-
-// directoryEntries retrieves directory entries using a short-lived cache to avoid redundant pagination of large folders.
-func (service *Service) directoryEntries(ctx context.Context, sess drive.Session, dirID string) ([]pan.File, error) {
-	files, _, err := service.loadDirectoryEntries(ctx, sess, dirID, false)
-	return files, err
 }
 
 func (service *Service) loadDirectoryEntries(ctx context.Context, sess drive.Session, dirID string, refresh bool) ([]pan.File, bool, error) {

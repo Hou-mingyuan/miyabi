@@ -1,12 +1,25 @@
 import assert from 'node:assert/strict'
 import { test } from 'vitest'
 
+import { viewBrowseParams } from '@/features/discover/browse-params'
 import { categoryBrowseParams } from '@/features/discover/category-params'
 import {
   categoryFromSearch,
   updateCategorySearch,
   validateDiscoverSearch
 } from '@/features/discover/search'
+
+test('only the released view filters by main category and sorts by update time', () => {
+  assert.deepEqual(viewBrowseParams('released', 2), {
+    page: 2,
+    order: 'desc',
+    main: ['m'],
+    sort: 'update'
+  })
+  for (const view of ['upcoming', 'category'] as const) {
+    assert.deepEqual(viewBrowseParams(view, 3), { page: 3, order: 'desc', sort: 'release' })
+  }
+})
 
 test('category search keeps zone and tag filters', () => {
   const search = validateDiscoverSearch({
@@ -30,9 +43,18 @@ test('category search keeps zone and tag filters', () => {
   })
 })
 
-test('invalid main and zone values are rejected', () => {
-  assert.throws(() => validateDiscoverSearch({ main: 'x' }), /通用筛选无效/)
-  assert.throws(() => validateDiscoverSearch({ zone: 'invalid' }), /影片分区无效/)
+test('invalid discover filters do not reset valid tags or other view pages', () => {
+  const search = validateDiscoverSearch({
+    view: 'unknown', zone: 'invalid', main: 'x', categoryID: [], tagID: 2024,
+    categoryPage: -1, upcomingPage: 3
+  })
+  assert.equal(search.view, undefined)
+  assert.equal(search.categoryPage, undefined)
+  assert.equal(search.upcomingPage, 3)
+  assert.deepEqual(categoryFromSearch(search), {
+    zone: 'censored', categoryID: '', tagID: '2024', main: ''
+  })
+  assert.equal(validateDiscoverSearch({ tagID: {} }).tagID, undefined)
 })
 
 test('changing a category filter resets the page', () => {

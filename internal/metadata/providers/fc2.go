@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/ppxb/miyabi/internal/codeid"
 	"github.com/ppxb/miyabi/internal/domain"
 	"github.com/ppxb/miyabi/internal/htmlx"
 	"github.com/ppxb/miyabi/internal/metadata"
@@ -26,7 +27,7 @@ var fc2ProductID = regexp.MustCompile(`^(?:FC2(?:[- ]*PPV)?[- ]*)?([0-9]+)$`)
 
 func (*FC2) Supports(code string) bool { return fc2Code.MatchString(code) }
 func (s *FC2) Fetch(ctx context.Context, ref domain.MovieRef) (domain.MovieMetadata, error) {
-	parts := fc2Code.FindStringSubmatch(ref.Code)
+	parts := fc2Code.FindStringSubmatch(codeid.Normalize(ref.Code))
 	if parts == nil {
 		return domain.MovieMetadata{}, metadata.ErrNotFound
 	}
@@ -45,13 +46,8 @@ func parseFC2(body, base, productID string) (domain.MovieMetadata, error) {
 	if htmlx.Class(doc, "items_notfound_header") != nil {
 		return domain.MovieMetadata{}, metadata.ErrNotFound
 	}
-	meta := func(property string) string {
-		return htmlx.Attr(htmlx.First(doc, func(n *html.Node) bool {
-			return n.Data == "meta" && htmlx.Attr(n, "property") == property
-		}), "content")
-	}
 	confirmed := false
-	if ref := meta("og:url"); ref != "" {
+	if ref := metaContent(doc, "og:url"); ref != "" {
 		u, err := url.Parse(fc2MediaURL(base, ref))
 		if err != nil || strings.TrimSuffix(u.Path, "/") != "/article/"+productID {
 			return domain.MovieMetadata{}, fmt.Errorf("FC2 商品页身份与请求不一致")
@@ -87,7 +83,7 @@ func parseFC2(body, base, productID string) (domain.MovieMetadata, error) {
 	}
 	thumb := htmlx.Class(doc, "items_article_MainitemThumb")
 	m.Thumbnail = fc2MediaURL(base, htmlx.Attr(htmlx.Tag(thumb, "img"), "src"))
-	m.Cover = fc2MediaURL(base, meta("og:image"))
+	m.Cover = fc2MediaURL(base, metaContent(doc, "og:image"))
 	if m.Cover == "" {
 		m.Cover = m.Thumbnail
 	}
@@ -116,13 +112,5 @@ func parseFC2(body, base, productID string) (domain.MovieMetadata, error) {
 }
 
 func fc2MediaURL(base, ref string) string {
-	if ref == "" {
-		return ""
-	}
-	u, err := url.Parse(htmlx.Absolute(base, ref))
-	if err != nil || u.Scheme != "https" || u.User != nil ||
-		(u.Hostname() != "fc2.com" && !strings.HasSuffix(u.Hostname(), ".fc2.com")) {
-		return ""
-	}
-	return u.String()
+	return mediaURLString(base, ref, func(host string) bool { return hostMatches(host, "fc2.com") })
 }

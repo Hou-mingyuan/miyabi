@@ -30,8 +30,9 @@ func (service *Service) publishMovie(ctx context.Context, sess drive.Session, jo
 	if err != nil {
 		return fmt.Errorf("read cached fanart: %w", err)
 	}
-	// Verify current video locations before exporting local files.
-	directories, err := service.movieDirectories(ctx, sess, input.MetadataPayload, true)
+	// Reuse the short-lived directory cache to avoid re-listing shared folders,
+	// while verifying each target video's live remote position before export.
+	directories, err := service.Directories(ctx, sess, input.MetadataPayload)
 	if err != nil {
 		return err
 	}
@@ -104,6 +105,10 @@ func (service *Service) publishMovie(ctx context.Context, sess drive.Session, jo
 			if err != nil {
 				return err
 			}
+			// Scope only the relay links. Snapshot fingerprints use provider IDs.
+			for i := range videos {
+				videos[i].ID = domain.FileReference(input.Source.AccountID, videos[i].ID)
+			}
 			if _, err := export.WriteMedia(cfg, input.Code, exportDoc, videos, poster, fanart); err != nil {
 				return err
 			}
@@ -150,7 +155,7 @@ func (service *Service) publishLocal(ctx context.Context, job tasks.Job, input P
 		if record.ManualCode != input.ManualCode {
 			return domain.E(domain.KindConflict, "影片番号已纠正，请使用新的刮削任务", nil)
 		}
-		files, err := service.db.File.Query().Where(movieFiles(input.Source), file.MovieIDEQ(input.MovieID)).All(ctx)
+		files, err := service.db.File.Query().Where(database.LibraryFiles(input.Source), file.MovieIDEQ(input.MovieID)).All(ctx)
 		if err != nil {
 			return err
 		}

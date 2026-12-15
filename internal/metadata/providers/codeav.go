@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"regexp"
 	"strconv"
 	"strings"
@@ -47,7 +48,7 @@ func (s *CodeAV) Fetch(ctx context.Context, ref domain.MovieRef) (domain.MovieMe
 	for _, slug := range codeAVSlugs(code) {
 		body, err := s.client.get(ctx, codeAVBase+"en/movie/"+slug)
 		if err != nil {
-			if err == metadata.ErrNotFound {
+			if errors.Is(err, metadata.ErrNotFound) {
 				continue
 			}
 			return domain.MovieMetadata{}, err
@@ -102,30 +103,28 @@ func parseCodeAVHTML(body []byte, code string) (domain.MovieMetadata, error) {
 		return n.Data == "script" && htmlx.Attr(n, "type") == "application/ld+json"
 	}) {
 		var doc codeAVMovie
-		if err := json.Unmarshal([]byte(codeAVScriptText(script)), &doc); err != nil || doc.Type != "Movie" {
+		if err := json.Unmarshal([]byte(htmlx.RawText(script)), &doc); err != nil || doc.Type != "Movie" {
 			continue
 		}
 		if product := codeAVProductCode(doc.Identifier); product != "" && !codeid.IsFormatEquivalent(product, code) {
 			return domain.MovieMetadata{}, metadata.ErrNotFound
 		}
-		original := codeAVStripCode(doc.Name, code)
+		title := codeAVStripCode(doc.Name, code)
+		original := ""
 		if len(doc.Image) > 0 {
-			if caption := codeAVStripCode(doc.Image[0].Caption, code); caption != "" {
-				original = caption
-			}
+			original = codeAVStripCode(doc.Image[0].Caption, code)
 		}
-		english := codeAVStripCode(doc.Name, code)
+		if title == "" {
+			title = original
+		}
 		movie := domain.Movie{
 			Code:        code,
-			Title:       original,
-			OriginTitle: english,
+			Title:       title,
+			OriginTitle: original,
 			Plot:        strings.TrimSpace(doc.Description),
 			ReleaseDate: releaseDate(doc.DatePublished),
 			Duration:    codeAVDurationMinutes(doc.Duration),
 			Sources:     []domain.SourceID{{Provider: "codeav", ID: code}},
-		}
-		if movie.Title == "" {
-			movie.Title = english
 		}
 		if len(doc.Image) > 0 {
 			movie.Cover = doc.Image[0].URL
@@ -170,21 +169,6 @@ func parseCodeAVHTML(body []byte, code string) (domain.MovieMetadata, error) {
 		return result, nil
 	}
 	return domain.MovieMetadata{}, metadata.ErrNotFound
-}
-
-func codeAVScriptText(script *html.Node) string {
-	var builder strings.Builder
-	var walk func(*html.Node)
-	walk = func(n *html.Node) {
-		if n.Type == html.TextNode {
-			builder.WriteString(n.Data)
-		}
-		for child := n.FirstChild; child != nil; child = child.NextSibling {
-			walk(child)
-		}
-	}
-	walk(script)
-	return builder.String()
 }
 
 func codeAVStripCode(value, code string) string {

@@ -22,6 +22,12 @@ type Store struct {
 	db     *sql.DB
 }
 
+// OfflineRecoveryFilter is shared with the query so SQLite can use the partial
+// index. Older failures only resume if they have a persisted control action.
+const OfflineRecoveryFilter = `status = 'running' OR (status = 'failed' AND (
+	json_extract(recovery, '$.action') IN ('cancel','switch','submit') OR
+	json_extract(recovery, '$.switch_pending') = 1))`
+
 func Open(ctx context.Context, dataDir string) (*Store, error) {
 	if err := os.MkdirAll(dataDir, 0o755); err != nil {
 		return nil, fmt.Errorf("create data directory: %w", err)
@@ -63,9 +69,19 @@ func Open(ctx context.Context, dataDir string) (*Store, error) {
 		client.Close()
 		return nil, err
 	}
+	if err := recycleOrphanActorImages(ctx, db); err != nil {
+		client.Close()
+		return nil, fmt.Errorf("move unowned actor images to recycle bin: %w", err)
+	}
 	if err := client.Schema.Create(ctx); err != nil {
 		client.Close()
 		return nil, fmt.Errorf("initialize database schema: %w", err)
+	}
+	// Ent's additive migration installed the account-scoped unique index first.
+	// Retire only the former File.file_id constraint, including on interrupted upgrades.
+	if _, err := db.ExecContext(ctx, `DROP INDEX IF EXISTS files_file_id_key`); err != nil {
+		client.Close()
+		return nil, fmt.Errorf("migrate file identity to account scope: %w", err)
 	}
 	if err := dropLegacyNameZhtColumns(ctx, db); err != nil {
 		client.Close()
@@ -74,6 +90,11 @@ func Open(ctx context.Context, dataDir string) (*Store, error) {
 	if err := createTaskIndexes(ctx, db); err != nil {
 		client.Close()
 		return nil, fmt.Errorf("initialize database indexes: %w", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS offline_pending_recovery
+		ON offline_downloads(account_id, directory_id, id) WHERE `+OfflineRecoveryFilter); err != nil {
+		client.Close()
+		return nil, fmt.Errorf("index pending offline downloads: %w", err)
 	}
 	if err := createMovieActorIndex(ctx, db); err != nil {
 		client.Close()
@@ -85,6 +106,28 @@ func Open(ctx context.Context, dataDir string) (*Store, error) {
 
 func (store *Store) Close() error {
 	return store.Client.Close()
+}
+
+func recycleOrphanActorImages(ctx context.Context, db *sql.DB) error {
+	var nullable bool
+	if err := db.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM pragma_table_info('actor_images') WHERE name = 'actor_profile_images' AND "notnull" = 0
+	)`).Scan(&nullable); err != nil || !nullable {
+		return err
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `
+		CREATE TABLE IF NOT EXISTS actor_images_recycle AS SELECT * FROM actor_images WHERE 0;
+		INSERT INTO actor_images_recycle SELECT * FROM actor_images WHERE actor_profile_images IS NULL;
+		DELETE FROM actor_images WHERE actor_profile_images IS NULL;
+	`); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // dropConflictingActorAliases removes rows that cannot satisfy the unique

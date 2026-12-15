@@ -1,6 +1,7 @@
 import { Link } from '@tanstack/react-router'
 import { useCallback, useState } from 'react'
 
+import { describeApiError } from '@/api/client'
 import { useLibraryMovies, useRecentMovies, useTopRatedMovies } from '@/api/library'
 import { isTaskActive, useTasks, type LibrarySource } from '@/api/tasks'
 import { AppPage } from '@/components/app-page'
@@ -8,6 +9,7 @@ import { EmptyState } from '@/components/empty-state'
 import { ErrorState, InlineError } from '@/components/error-state'
 import { PageHeader } from '@/components/page-header'
 import { Button } from '@/components/ui/button'
+import { Spinner } from '@/components/ui/spinner'
 import { ContinueWatching } from '@/features/library/continue-watching'
 import { LibraryProgress } from '@/features/library/library-progress'
 import { EMPTY_MOVIES } from '@/features/library/movie-card'
@@ -37,10 +39,16 @@ export function LibraryPage() {
 
       {library.isError ? (
         <ErrorState
-          message="无法读取媒体库，请检查后端服务后重试"
+          message={describeApiError(library.error)}
           onRetry={() => void library.refetch()}
           retrying={library.isFetching}
         />
+      ) : library.isPending ? (
+        <div className="flex flex-1 items-center justify-center py-16">
+          <Spinner className="size-5 text-muted-foreground" />
+        </div>
+      ) : library.data?.total === 0 ? (
+        <LibraryEmptyState source={library.data.source} />
       ) : (
         <>
           <ContinueWatching onPlay={playMovie} />
@@ -48,7 +56,7 @@ export function LibraryPage() {
             title="最近加入"
             movies={recent.data?.movies ?? EMPTY_MOVIES}
             isPending={recent.isPending}
-            isError={recent.isError}
+            error={recent.error}
             onRetry={retryRecent}
             retrying={recent.isFetching}
             onPlay={playMovie}
@@ -57,14 +65,11 @@ export function LibraryPage() {
             title="高分影片"
             movies={topRated.data ?? EMPTY_MOVIES}
             isPending={topRated.isPending}
-            isError={topRated.isError}
+            error={topRated.error}
             onRetry={retryTopRated}
             retrying={topRated.isFetching}
             onPlay={playMovie}
           />
-          {!library.isPending && library.data?.total === 0 ? (
-            <LibraryEmptyState source={library.data?.source} />
-          ) : null}
         </>
       )}
 
@@ -79,7 +84,7 @@ function LibraryTaskError() {
   const tasks = useTasks()
 
   if (!tasks.isError) return null
-  return <InlineError>暂时无法获取任务状态，请检查后端服务后重试。</InlineError>
+  return <InlineError>暂时无法获取任务状态，{describeApiError(tasks.error)}</InlineError>
 }
 
 function LibraryEmptyState({ source }: { source?: LibrarySource }) {

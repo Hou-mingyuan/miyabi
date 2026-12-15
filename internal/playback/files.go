@@ -5,12 +5,15 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 
+	"github.com/ppxb/miyabi/internal/database"
 	"github.com/ppxb/miyabi/internal/domain"
 	"github.com/ppxb/miyabi/internal/drive"
 	"github.com/ppxb/miyabi/internal/ent"
@@ -36,7 +39,7 @@ func (service *Service) StartHLS(ctx context.Context, fileID, userAgent string) 
 	if err != nil {
 		return Playback{}, err
 	}
-	result.FileID = opened.fileID
+	result.FileID = domain.FileReference(opened.source.AccountID, opened.fileID)
 	return result, nil
 }
 
@@ -49,8 +52,9 @@ type openedFile struct {
 }
 
 func (service *Service) openFile(ctx context.Context, fileID string) (openedFile, error) {
-	record, err := service.database.File.Query().Where(file.FileIDEQ(fileID)).
-		Select(file.FieldAccountID, file.FieldRootID, file.FieldPickCode, file.FieldName, file.FieldPath, file.FieldIsFolder, file.FieldMovieID).Only(ctx)
+	query := service.database.File.Query().Select(file.FieldFileID, file.FieldScanID, file.FieldAccountID,
+		file.FieldRootID, file.FieldPickCode, file.FieldName, file.FieldPath, file.FieldIsFolder, file.FieldMovieID)
+	record, err := database.ReferencedFile(ctx, query, fileID)
 	if err != nil {
 		return openedFile{}, fmt.Errorf("read indexed video: %w", err)
 	}
@@ -70,7 +74,7 @@ func (service *Service) openFileRecord(ctx context.Context, record *ent.File) (o
 		if record.MovieID == nil {
 			return openedFile{}, domain.E(domain.KindNotFound, "影片文件夹未关联影片", nil)
 		}
-		resolved, err := drive.ResolveFolder(ctx, sess, source, *record.MovieID, record.FileID, record.Path)
+		resolved, err := drive.ResolveFolder(ctx, sess, source, *record.MovieID, record)
 		if err != nil {
 			return openedFile{}, err
 		}
@@ -117,6 +121,7 @@ func (service *Service) resolveMovieFolders(ctx context.Context, movieID int, re
 		return records, nil
 	}
 	resolved := make([][]*ent.File, len(records))
+	failures := make([]error, len(records))
 	group, groupCtx := errgroup.WithContext(ctx)
 	group.SetLimit(folderResolveWorkers)
 	for _, index := range folderIndexes {
@@ -124,11 +129,13 @@ func (service *Service) resolveMovieFolders(ctx context.Context, movieID int, re
 		group.Go(func() error {
 			sess, source, err := service.drive.OpenFileSource(groupCtx, record.AccountID, record.RootID)
 			if err != nil {
-				return err
+				failures[index] = fmt.Errorf("open movie folder source %s: %w", record.Path, err)
+				return nil
 			}
-			files, err := drive.ResolveFolder(groupCtx, sess, source, movieID, record.FileID, record.Path)
+			files, err := drive.ResolveFolder(groupCtx, sess, source, movieID, record)
 			if err != nil {
-				return err
+				failures[index] = fmt.Errorf("resolve movie folder %s: %w", record.Path, err)
+				return nil
 			}
 			resolved[index] = files
 			return nil
@@ -138,13 +145,52 @@ func (service *Service) resolveMovieFolders(ctx context.Context, movieID int, re
 		return nil, err
 	}
 	var files []*ent.File
-	for _, index := range folderIndexes {
+	var errs []error
+	for index, record := range records {
+		if !record.IsFolder {
+			files = append(files, record)
+			continue
+		}
+		if failures[index] != nil {
+			errs = append(errs, failures[index])
+			continue
+		}
 		files = append(files, resolved[index]...)
+	}
+	for _, err := range errs {
+		slog.WarnContext(ctx, "skip unavailable movie folder", "movie_id", movieID, "error", err)
+	}
+	if len(files) == 0 && len(errs) > 0 {
+		return nil, errors.Join(errs...)
 	}
 	return files, nil
 }
 
-// StartMovie starts playback for a movie's primary video in one call.
+func (service *Service) movieFiles(ctx context.Context, movieID int) ([]*ent.File, error) {
+	records, err := service.database.File.Query().
+		Where(file.MovieIDEQ(movieID)).
+		Select(file.FieldFileID, file.FieldScanID, file.FieldSize, file.FieldAccountID, file.FieldRootID, file.FieldPickCode, file.FieldName, file.FieldPath, file.FieldIsFolder, file.FieldMovieID).
+		Order(ent.Desc(file.FieldSize), ent.Asc(file.FieldPath), ent.Asc(file.FieldID)).All(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("read indexed videos: %w", err)
+	}
+	return records, nil
+}
+
+func (service *Service) movieCandidates(ctx context.Context, movieID int, records []*ent.File, resume *domain.WatchResume) ([]*ent.File, *domain.WatchResume, error) {
+	records, err := service.resolveMovieFolders(ctx, movieID, records)
+	if err != nil {
+		return nil, nil, err
+	}
+	candidates, resume := playableFiles(records, resume)
+	if len(candidates) == 0 {
+		return nil, nil, domain.E(domain.KindNotFound, "当前挂载目录中未找到可播放的文件", nil)
+	}
+	return candidates, resume, nil
+}
+
+// StartMovie starts playback for a movie's primary video in one call. When the
+// preferred file cannot be opened, it tries the remaining copies in order.
 func (service *Service) StartMovie(ctx context.Context, movieID int, userAgent string) (Playback, error) {
 	var (
 		records   []*ent.File
@@ -156,10 +202,7 @@ func (service *Service) StartMovie(ctx context.Context, movieID int, userAgent s
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		records, fileErr = service.database.File.Query().
-			Where(file.MovieIDEQ(movieID)).
-			Select(file.FieldFileID, file.FieldSize, file.FieldAccountID, file.FieldRootID, file.FieldPickCode, file.FieldName, file.FieldPath, file.FieldIsFolder, file.FieldMovieID).
-			Order(ent.Desc(file.FieldSize), ent.Asc(file.FieldPath), ent.Asc(file.FieldID)).All(ctx)
+		records, fileErr = service.movieFiles(ctx, movieID)
 	}()
 	go func() {
 		defer wg.Done()
@@ -167,75 +210,126 @@ func (service *Service) StartMovie(ctx context.Context, movieID int, userAgent s
 	}()
 	wg.Wait()
 	if fileErr != nil {
-		return Playback{}, fmt.Errorf("read indexed videos: %w", fileErr)
+		return Playback{}, fileErr
 	}
 	if resumeErr != nil {
 		return Playback{}, resumeErr
 	}
-	records, fileErr = service.resolveMovieFolders(ctx, movieID, records)
-	if fileErr != nil {
-		return Playback{}, fileErr
-	}
-	target, resume := service.selectPlayableFile(ctx, records, resume)
-	if target == nil {
-		return Playback{}, domain.E(domain.KindNotFound, "当前挂载目录中未找到可播放的文件", nil)
-	}
-	if target.AccountID == domain.LocalAccountID {
-		return service.startLocalPlayback(ctx, target, resume)
-	}
-	opened, err := service.openFileRecord(ctx, target)
+	candidates, resume, err := service.movieCandidates(ctx, movieID, records, resume)
 	if err != nil {
 		return Playback{}, err
 	}
-	specs, err := service.resolveSpecs(ctx, opened.sess, opened.source.AccountID, target.FileID, opened.pickCode, userAgent)
-	if err != nil {
-		return Playback{}, err
+	var errs []error
+	for _, target := range candidates {
+		if err := ctx.Err(); err != nil {
+			return Playback{}, err
+		}
+		targetResume := resumeFor(target, resume)
+		if target.AccountID == domain.LocalAccountID {
+			localPath, err := service.LocateLocalFile(ctx, target.FileID)
+			if err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			result, err := startLocalPlayback(target, localPath, targetResume)
+			if err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			return result, nil
+		}
+		opened, err := service.openFileRecord(ctx, target)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		specs, err := service.resolveSpecs(ctx, opened.sess, opened.source.AccountID, target.FileID, opened.pickCode, userAgent)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		result, err := service.createSession(opened.source, opened.sess.AuthorizationVersion(), specs)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		result.FileID = domain.FileReference(target.AccountID, target.FileID)
+		result.Resume = targetResume
+		return result, nil
 	}
-	result, err := service.createSession(opened.source, opened.sess.AuthorizationVersion(), specs)
-	if err != nil {
-		return Playback{}, err
-	}
-	result.FileID = target.FileID
-	result.Resume = resume
-	return result, nil
+	return Playback{}, joinPlaybackErrors(errs)
 }
 
-// selectPlayableFile picks the file StartMovie/Mpv should play: the resumed file
-// when present, otherwise the largest. A local pick that can no longer be located
-// falls back to a playable cloud file so a removed local root never blocks play.
-func (service *Service) selectPlayableFile(ctx context.Context, records []*ent.File, resume *domain.WatchResume) (*ent.File, *domain.WatchResume) {
+// playableFiles returns every indexed file in playback priority order: the
+// resumed file first when it still exists, then the rest by size (largest
+// first). Folder placeholders are size zero until resolved, so sorting here
+// applies the real sizes of their videos as well.
+func playableFiles(records []*ent.File, resume *domain.WatchResume) ([]*ent.File, *domain.WatchResume) {
 	if len(records) == 0 {
 		return nil, nil
 	}
-	target := records[0]
+	records = slices.Clone(records)
+	slices.SortStableFunc(records, func(a, b *ent.File) int {
+		if a.Size != b.Size {
+			if a.Size > b.Size {
+				return -1
+			}
+			return 1
+		}
+		if a.Path != b.Path {
+			return strings.Compare(a.Path, b.Path)
+		}
+		return strings.Compare(a.FileID, b.FileID)
+	})
 	if resume != nil {
-		matched := false
-		for _, item := range records {
-			if item.FileID == resume.FileID {
-				target, matched = item, true
-				break
-			}
-		}
-		if !matched {
-			resume = nil
-		}
-	}
-	if target.AccountID == domain.LocalAccountID {
-		if _, err := service.LocateLocalFile(ctx, target.FileID); err != nil {
-			var fallback *ent.File
-			for _, item := range records {
-				if item.AccountID != domain.LocalAccountID {
-					fallback = item
-					break
+		accountID, fileID := domain.ParseFileReference(resume.FileID)
+		match := -1
+		for index, item := range records {
+			if item.FileID == fileID && (accountID == "" || item.AccountID == accountID) {
+				if match >= 0 {
+					return records, nil
 				}
+				match = index
 			}
-			if fallback == nil {
-				return nil, nil
+		}
+		if match >= 0 {
+			item := records[match]
+			copy(records[1:match+1], records[:match])
+			records[0] = item
+			if ref := domain.FileReference(item.AccountID, item.FileID); ref != resume.FileID {
+				updated := *resume
+				updated.FileID = ref
+				resume = &updated
 			}
-			target, resume = fallback, nil
+			return records, resume
 		}
 	}
-	return target, resume
+	return records, nil
+}
+
+func resumeFor(target *ent.File, resume *domain.WatchResume) *domain.WatchResume {
+	if resume == nil || resume.FileID != domain.FileReference(target.AccountID, target.FileID) {
+		return nil
+	}
+	return resume
+}
+
+// joinPlaybackErrors keeps every attempt's cause while surfacing a
+// non-not-found failure first, so an unauthorized or unavailable provider is
+// not hidden by a later missing local copy.
+func joinPlaybackErrors(errs []error) error {
+	ordered := make([]error, 0, len(errs))
+	for _, err := range errs {
+		if domain.KindOf(err) != domain.KindNotFound {
+			ordered = append(ordered, err)
+		}
+	}
+	for _, err := range errs {
+		if domain.KindOf(err) == domain.KindNotFound {
+			ordered = append(ordered, err)
+		}
+	}
+	return errors.Join(ordered...)
 }
 
 // PrimaryFile reports the file MPV should open for a movie, and whether it is a
@@ -248,29 +342,32 @@ type PrimaryFile struct {
 }
 
 func (service *Service) PrimaryFile(ctx context.Context, movieID int) (PrimaryFile, error) {
-	records, err := service.database.File.Query().
-		Where(file.MovieIDEQ(movieID)).
-		Select(file.FieldFileID, file.FieldName, file.FieldSize, file.FieldAccountID, file.FieldRootID, file.FieldPath, file.FieldIsFolder, file.FieldMovieID).
-		Order(ent.Desc(file.FieldSize), ent.Asc(file.FieldPath), ent.Asc(file.FieldID)).All(ctx)
-	if err != nil {
-		return PrimaryFile{}, fmt.Errorf("read indexed videos: %w", err)
-	}
-	records, err = service.resolveMovieFolders(ctx, movieID, records)
+	records, err := service.movieFiles(ctx, movieID)
 	if err != nil {
 		return PrimaryFile{}, err
 	}
-	target, _ := service.selectPlayableFile(ctx, records, nil)
-	if target == nil {
-		return PrimaryFile{}, domain.E(domain.KindNotFound, "当前挂载目录中未找到可播放的文件", nil)
+	candidates, _, err := service.movieCandidates(ctx, movieID, records, nil)
+	if err != nil {
+		return PrimaryFile{}, err
 	}
-	local := target.AccountID == domain.LocalAccountID
-	provider := ""
-	if !local && service.drive != nil {
-		if source, ok, err := service.drive.Mount(ctx, target.AccountID); err == nil && ok {
-			provider = source.Provider
+	var errs []error
+	for _, target := range candidates {
+		local := target.AccountID == domain.LocalAccountID
+		if local {
+			if _, err := service.LocateLocalFile(ctx, target.FileID); err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			return PrimaryFile{FileID: target.FileID, Name: target.Name, Local: true}, nil
 		}
+		opened, err := service.openFileRecord(ctx, target)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		return PrimaryFile{FileID: domain.FileReference(target.AccountID, target.FileID), Name: target.Name, Provider: opened.source.Provider}, nil
 	}
-	return PrimaryFile{FileID: target.FileID, Name: target.Name, Local: local, Provider: provider}, nil
+	return PrimaryFile{}, joinPlaybackErrors(errs)
 }
 
 // resolveSpecs asks the shared drive resolver for a direct URL or transcoded
@@ -289,10 +386,9 @@ func (service *Service) resolveSpecs(ctx context.Context, sess drive.MediaSessio
 func hlsSpecs(sources []pan.PlaySource) []mediaSpec {
 	specs := make([]mediaSpec, 0, len(sources))
 	for _, item := range sources {
+		// HLS is only the transcode fallback. The direct download branch above
+		// is the only true original source, so renditions show their resolution.
 		label := fmt.Sprintf("%dp", item.Height)
-		if item.Definition == 100 {
-			label = "原画 · " + label
-		}
 		specs = append(specs, mediaSpec{address: item.URL, mediaType: "application/x-mpegurl", label: label, playlist: true})
 	}
 	return specs
@@ -402,13 +498,13 @@ func withinAny(roots []string, target string) bool {
 
 // startLocalPlayback exposes a local file through this server (see the
 // /api/play-local route) instead of the cloud proxy session.
-func (service *Service) startLocalPlayback(ctx context.Context, record *ent.File, resume *domain.WatchResume) (Playback, error) {
+func startLocalPlayback(record *ent.File, localPath string, resume *domain.WatchResume) (Playback, error) {
 	if !domain.IsMedia(record.Name) {
 		return Playback{}, domain.E(domain.KindNotFound, "视频已不在当前媒体目录中，请重新扫描", fs.ErrNotExist)
 	}
 	return Playback{
-		FileID:  record.FileID,
-		Sources: []MediaSource{{Src: "/api/play-local/" + record.FileID, Type: service.localMediaType(ctx, record), Label: "原画"}},
+		FileID:  domain.FileReference(record.AccountID, record.FileID),
+		Sources: []MediaSource{{Src: "/api/play-local/" + record.FileID, Type: localMediaType(record.Name, localPath), Label: "原画"}},
 		Source: domain.LibrarySource{
 			AccountID: domain.LocalAccountID,
 			Directory: domain.LibraryDirectory{ID: domain.LocalAccountID, Name: "本地目录"},
@@ -417,15 +513,13 @@ func (service *Service) startLocalPlayback(ctx context.Context, record *ent.File
 	}, nil
 }
 
-func (service *Service) localMediaType(ctx context.Context, record *ent.File) string {
-	if strings.EqualFold(filepath.Ext(record.Name), ".m3u8") {
+func localMediaType(name, localPath string) string {
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".m3u8":
 		return "application/x-mpegurl"
-	}
-	if strings.EqualFold(filepath.Ext(record.Name), ".strm") {
-		if path, err := service.LocateLocalFile(ctx, record.FileID); err == nil {
-			if body, err := os.ReadFile(path); err == nil && isHLSURL(firstNonBlankLine(string(body))) {
-				return "application/x-mpegurl"
-			}
+	case ".strm":
+		if body, err := os.ReadFile(localPath); err == nil && isHLSURL(firstNonBlankLine(string(body))) {
+			return "application/x-mpegurl"
 		}
 	}
 	return "video/mp4"

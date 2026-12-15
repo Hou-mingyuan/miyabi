@@ -90,17 +90,23 @@ func (s *Service) copyProfileImages(ctx context.Context, tx *ent.Tx, fromPid, to
 	return s.appendImageRows(ctx, tx, toPid, items)
 }
 
-// imageRels merges gfriends image paths across the given names.
-func (s *Service) imageRels(ctx context.Context, names []string) []string {
+// imageRels merges gfriends image paths across the given names. local restricts
+// the lookup to the already available index so request paths never download it.
+func (s *Service) imageRels(ctx context.Context, names []string, local bool) []string {
 	if !s.sourceEnabled(ctx, "gfriends") {
 		return nil
 	}
 	seen := make(map[string]bool)
 	var rels []string
 	for _, name := range names {
-		images, err := s.gfriends.Images(ctx, name)
-		if err != nil {
-			continue
+		var images []string
+		if local {
+			images = s.gfriends.LocalImages(name)
+		} else {
+			var err error
+			if images, err = s.gfriends.Images(ctx, name); err != nil {
+				continue
+			}
 		}
 		for _, rel := range images {
 			if !seen[rel] {
@@ -189,19 +195,28 @@ func (s *Service) FetchAvatar(ctx context.Context, pid, width int) ([]byte, erro
 	}
 	// Only an explicit provider avatar may follow gfriends. Gallery pictures
 	// and the avatar scraped with the movies are not avatars.
+	var providers []string
 	for _, provider := range s.providers {
-		name := provider.Name()
-		if !s.sourceEnabled(ctx, name) {
-			continue
+		if s.sourceEnabled(ctx, provider.Name()) {
+			providers = append(providers, provider.Name())
 		}
-		photos, err := s.db.ActorImage.Query().
-			Where(actorimage.HasActorWith(actorprofile.ID(pid)), actorimage.ProviderEQ(name), actorimage.RoleEQ("avatar")).
-			Order(ent.Asc(actorimage.FieldPosition)).
-			All(ctx)
-		if err != nil {
-			return nil, err
-		}
-		for _, photo := range photos {
+	}
+	if len(providers) == 0 {
+		return nil, ErrNotFound
+	}
+	photos, err := s.db.ActorImage.Query().
+		Where(actorimage.HasActorWith(actorprofile.ID(pid)), actorimage.ProviderIn(providers...), actorimage.RoleEQ("avatar")).
+		Select(actorimage.FieldProvider, actorimage.FieldURL).
+		Order(ent.Asc(actorimage.FieldPosition)).All(ctx)
+	if err != nil {
+		return nil, err
+	}
+	byProvider := make(map[string][]*ent.ActorImage)
+	for _, photo := range photos {
+		byProvider[photo.Provider] = append(byProvider[photo.Provider], photo)
+	}
+	for _, name := range providers {
+		for _, photo := range byProvider[name] {
 			src := imageSource{provider: photo.Provider, ref: photo.URL}
 			if data, ok := s.cachedAvatarVariant(src, width); ok {
 				return data, nil
@@ -339,7 +354,7 @@ func (s *Service) avatarSources(ctx context.Context, pid int, names []string) []
 		}
 		return out
 	}
-	rels := s.imageRels(ctx, names)
+	rels := s.imageRels(ctx, names, true)
 	out := make([]imageSource, 0, len(rels))
 	for _, rel := range rels {
 		out = append(out, imageSource{provider: "gfriends", ref: rel})
@@ -403,7 +418,7 @@ func (s *Service) seedGfriendsImages(ctx context.Context, pid int, names []strin
 	if err != nil || count > 0 {
 		return err
 	}
-	return s.persistImages(ctx, pid, s.imageRels(ctx, names))
+	return s.persistImages(ctx, pid, s.imageRels(ctx, names, false))
 }
 
 // persistImages seeds the actor's gfriends portraits once, only while the

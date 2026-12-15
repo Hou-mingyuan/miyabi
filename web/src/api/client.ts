@@ -19,7 +19,7 @@ export function describeApiError(error: unknown): string {
 }
 
 type QueryValue = string | number | readonly string[] | undefined
-type RequestOptions = Pick<RequestInit, 'keepalive'>
+type RequestOptions = Pick<RequestInit, 'keepalive' | 'signal'>
 
 export async function apiGet<T>(
   path: string,
@@ -44,10 +44,6 @@ export function apiPost<T>(path: string, body?: unknown, options?: RequestOption
 
 export function apiDelete<T>(path: string): Promise<T> {
   return request<T>(path, { method: 'DELETE' })
-}
-
-export function apiPatch<T>(path: string, body?: unknown): Promise<T> {
-  return requestJSON<T>(path, 'PATCH', body)
 }
 
 export function apiPut<T>(path: string, body: unknown): Promise<T> {
@@ -79,7 +75,7 @@ export function imageURL(source: string, width?: number) {
 
 function requestJSON<T>(
   path: string,
-  method: 'POST' | 'PATCH' | 'PUT',
+  method: 'POST' | 'PUT',
   body: unknown,
   options?: RequestOptions
 ): Promise<T> {
