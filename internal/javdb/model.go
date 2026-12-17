@@ -2,7 +2,9 @@ package javdb
 
 import (
 	"fmt"
+	"strings"
 	"time"
+	"unicode"
 
 	"github.com/ppxb/miyabi/internal/domain"
 	"github.com/ppxb/miyabi/internal/netx"
@@ -10,7 +12,7 @@ import (
 
 const (
 	appVersion       = "official"
-	appVersionNumber = "1.9.43"
+	appVersionNumber = "1.9.44"
 	userAgent        = "Dart/3.14 (dart:io)"
 	defaultLanguage  = "zh-TW"
 	defaultTimeout   = 20 * time.Second
@@ -26,8 +28,15 @@ var apiBaseURL = "https://javdb.com"
 // optional and only used for category browsing.
 type Options struct {
 	DeviceUUID string
+	Device     DeviceCredentials
 	Proxy      *netx.ProxyManager
 	Timeout    time.Duration
+}
+
+// DeviceCredentials are issued by JavDB when registering an App API device.
+type DeviceCredentials struct {
+	DeviceID     string `json:"device_id"`
+	DeviceSecret string `json:"device_secret"`
 }
 
 // APIError is returned when JavDB responds with success: 0.
@@ -52,7 +61,7 @@ func (e *APIError) Error() string {
 func (e *APIError) DomainKind() domain.Kind { return domain.KindUpstream }
 
 func (e *APIError) PublicMessage() string {
-	if e.Message == "" {
+	if !strings.ContainsFunc(e.Message, func(r rune) bool { return unicode.Is(unicode.Han, r) }) {
 		return "JavDB 返回了错误"
 	}
 	return "JavDB 返回了错误：" + e.Message

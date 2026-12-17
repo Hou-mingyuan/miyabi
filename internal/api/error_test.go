@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	neturl "net/url"
 	"strings"
 	"testing"
 
@@ -63,18 +64,6 @@ func TestBindingErrorsHavePublicMessages(t *testing.T) {
 	}
 }
 
-func TestCrossOriginErrorHasDiagnostics(t *testing.T) {
-	var logs bytes.Buffer
-	router := NewRouter(Dependencies{Access: NewAccessGateService("", ""), Logger: slog.New(slog.NewJSONHandler(&logs, nil))})
-	request := httptest.NewRequest(http.MethodPost, "/api/subscriptions", nil)
-	request.Header.Set("Sec-Fetch-Site", "cross-site")
-	response := httptest.NewRecorder()
-	router.ServeHTTP(response, request)
-	if response.Code != http.StatusForbidden || !strings.Contains(response.Body.String(), "CROSS_ORIGIN_DENIED") || !strings.Contains(logs.String(), "不允许跨来源修改请求") {
-		t.Errorf("expected diagnosed cross-origin denial, status=%d", response.Code)
-	}
-}
-
 func TestExternalMediaRoutesRequireAccessBeforeBinding(t *testing.T) {
 	router := NewRouter(Dependencies{
 		Access: NewAccessGateService("", ""), STRMToken: t.Name(),
@@ -92,7 +81,7 @@ func TestExternalMediaRoutesRequireAccessBeforeBinding(t *testing.T) {
 func TestRequestBaseRespectsTrustedProxies(t *testing.T) {
 	router := gin.New()
 	router.GET("/", forwardedHTTPS([]string{"192.0.2.1", "2001:db8::/64", "::ffff:198.51.100.0/120"}), func(c *gin.Context) {
-		c.String(http.StatusOK, requestBase(c))
+		c.String(http.StatusOK, requestBase(c, c.Query("origin"), c.Query("public")))
 	})
 	for _, test := range []struct{ scheme, peer, proto, want string }{
 		{"http", "192.0.2.1:80", "https", "https"},
@@ -113,6 +102,42 @@ func TestRequestBaseRespectsTrustedProxies(t *testing.T) {
 	}
 }
 
+func TestRequestBaseUsesReachableBaseForLoopbackRequests(t *testing.T) {
+	router := gin.New()
+	router.GET("/", func(c *gin.Context) {
+		c.String(http.StatusOK, requestBase(c, c.Query("origin"), c.Query("public")))
+	})
+	for _, test := range []struct {
+		name, target, origin, public, want string
+	}{
+		{"loopback host uses configured public URL", "http://127.0.0.1:8080/", "", "http://192.168.1.50:8080/", "http://192.168.1.50:8080"},
+		{"browser origin wins behind a rewriting proxy", "http://127.0.0.1:8080/", "https://miyabi.example.com", "http://192.168.1.50:8080", "https://miyabi.example.com"},
+		{"loopback origin falls back to public URL", "http://127.0.0.1:8080/", "http://localhost:8080", "http://192.168.1.50:8080", "http://192.168.1.50:8080"},
+		{"invalid origin is ignored", "http://127.0.0.1:8080/", "javascript:alert(1)", "http://192.168.1.50:8080", "http://192.168.1.50:8080"},
+		{"reachable host keeps the request host", "http://192.168.1.50:8080/", "", "", "http://192.168.1.50:8080"},
+		{"ipv6 loopback falls back to public URL", "http://[::1]:8080/", "", "http://192.168.1.50:8080", "http://192.168.1.50:8080"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			query := neturl.Values{}
+			if test.origin != "" {
+				query.Set("origin", test.origin)
+			}
+			if test.public != "" {
+				query.Set("public", test.public)
+			}
+			target := test.target
+			if encoded := query.Encode(); encoded != "" {
+				target += "?" + encoded
+			}
+			response := httptest.NewRecorder()
+			router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, target, nil))
+			if response.Body.String() != test.want {
+				t.Fatalf("got %q, want %q", response.Body.String(), test.want)
+			}
+		})
+	}
+}
+
 func TestErrorMiddlewareMapsDomainErrorsToStatusAndMessage(t *testing.T) {
 	for _, scenario := range []struct {
 		name    string
@@ -128,7 +153,7 @@ func TestErrorMiddlewareMapsDomainErrorsToStatusAndMessage(t *testing.T) {
 		{name: "magnet not found", err: fmt.Errorf("add: %w", offline.ErrMagnetNotFound), status: http.StatusBadRequest, message: offline.ErrMagnetNotFound.PublicMessage()},
 		{name: "invalid proxy", err: proxyValidationError(), status: http.StatusBadRequest, message: "代理配置无效: 代理地址必须包含协议（如 http://）与主机地址"},
 		{name: "cache busy", err: maintenance.ErrCacheBusy, status: http.StatusConflict, message: maintenance.ErrCacheBusy.PublicMessage()},
-		{name: "file missing", err: fmt.Errorf("影片文件不存在，请重新扫描: %w", fs.ErrNotExist), status: http.StatusNotFound, message: "影片文件不存在，请重新扫描: file does not exist"},
+		{name: "file missing", err: fmt.Errorf("影片文件不存在，请重新扫描: %w", fs.ErrNotExist), status: http.StatusNotFound, message: "资源不存在"},
 		{name: "custom not found message preserved", err: domain.E(domain.KindNotFound, "影片不在当前媒体库中", &ent.NotFoundError{}), status: http.StatusNotFound, message: "影片不在当前媒体库中"},
 		{name: "bare ent not found uses canonical message", err: fmt.Errorf("load movie: %w", &ent.NotFoundError{}), status: http.StatusNotFound, message: "资源不存在"},
 		{name: "pan unauthorized", err: fmt.Errorf("list: %w", pan.ErrUnauthorized), status: http.StatusUnauthorized, message: pan.ErrUnauthorized.PublicMessage(), code: "PAN_UNAUTHORIZED"},
@@ -136,7 +161,7 @@ func TestErrorMiddlewareMapsDomainErrorsToStatusAndMessage(t *testing.T) {
 		{name: "access password", err: ErrAccessPassword, status: http.StatusUnauthorized, message: ErrAccessPassword.PublicMessage()},
 		{name: "upstream gateway error", err: domain.E(domain.KindUpstream, "上游服务异常", errors.New("javdb timeout")), status: http.StatusBadGateway, message: "上游服务异常"},
 
-		{name: "javdb api error", err: fmt.Errorf("get JavDB movie detail: %w", &javdb.APIError{Action: "movie", Message: "not found"}), status: http.StatusBadGateway, message: "JavDB 返回了错误：not found"},
+		{name: "javdb api error", err: fmt.Errorf("get JavDB movie detail: %w", &javdb.APIError{Action: "movie", Message: "not found"}), status: http.StatusBadGateway, message: "JavDB 返回了错误"},
 		{name: "javdb http error", err: fmt.Errorf("search JavDB: %w", &javdb.HTTPError{StatusCode: 503}), status: http.StatusBadGateway, message: "JavDB 服务异常（HTTP 503），请稍后重试"},
 		{name: "javdb captcha required", err: fmt.Errorf("browse JavDB: %w", javdb.ErrCaptchaRequired), status: http.StatusUnauthorized, message: javdb.ErrCaptchaRequired.PublicMessage(), code: "JAVDB_CAPTCHA_REQUIRED"},
 		{name: "public message wins", err: fmt.Errorf("wrapped: %w", &publicError{message: "115 说明文案"}), status: http.StatusInternalServerError, message: "115 说明文案"},

@@ -24,6 +24,7 @@ type Dependencies struct {
 	Drive          DriveManager
 	Offline        OfflineManager
 	Monitor        SubscriptionManager
+	Settings       SubscriptionSettings
 	Library        LibraryManager
 	Play           PlayManager
 	STRM           STRMRelay
@@ -34,6 +35,7 @@ type Dependencies struct {
 	Logs           LogReader
 	Network        NetworkManager
 	Emby           EmbyManager
+	Server         ServerSettings
 	JavDB          JavDBManager
 	Sources        SourceManager
 	Actors         ActorManager
@@ -65,7 +67,7 @@ func NewRouter(deps Dependencies) *gin.Engine {
 
 	loginLimiter := newLoginRateLimiter(5, 5*time.Minute, 24*time.Hour)
 
-	api := router.Group("/api", noStore(), sameOriginMiddleware(), forwardedHTTPS(deps.TrustedProxies))
+	api := router.Group("/api", noStore(), forwardedHTTPS(deps.TrustedProxies))
 
 	authAPI := api.Group("/auth")
 	authAPI.GET("/config", accessConfigHandler(deps.Access))
@@ -110,6 +112,8 @@ func NewRouter(deps Dependencies) *gin.Engine {
 	settingsAPI.GET("/logs", dataLogsHandler(deps.Logs))
 	settingsAPI.GET("/network", networkHandler(deps.Network))
 	settingsAPI.PUT("/network", networkUpdateHandler(deps.Network))
+	settingsAPI.GET("/server", serverSettingsGetHandler(deps.Server))
+	settingsAPI.PUT("/server", serverSettingsUpdateHandler(deps.Server))
 	settingsAPI.GET("/emby", embyConfigHandler(deps.Emby))
 	settingsAPI.PUT("/emby", embyUpdateHandler(deps.Emby))
 	settingsAPI.POST("/emby/test", embyTestHandler(deps.Emby))
@@ -118,8 +122,8 @@ func NewRouter(deps Dependencies) *gin.Engine {
 	settingsAPI.PUT("/javdb", javdbUpdateHandler(deps.JavDB))
 	settingsAPI.POST("/javdb/captcha", javdbCaptchaHandler(deps.JavDB))
 	settingsAPI.POST("/javdb/login", javdbLoginHandler(deps.JavDB))
-	settingsAPI.GET("/subscription", subscriptionSettingsGetHandler(deps.Monitor))
-	settingsAPI.PUT("/subscription", subscriptionSettingsUpdateHandler(deps.Monitor))
+	settingsAPI.GET("/subscription", subscriptionSettingsGetHandler(deps.Settings))
+	settingsAPI.PUT("/subscription", subscriptionSettingsUpdateHandler(deps.Settings))
 	settingsAPI.GET("/sources", sourceListHandler(deps.Sources))
 	settingsAPI.PUT("/sources", sourceUpdateHandler(deps.Sources))
 
@@ -127,8 +131,9 @@ func NewRouter(deps Dependencies) *gin.Engine {
 	protected.GET("/mpv-bridge/install.ps1", mpvBridgeScriptHandler(mpvBridgeInstall, "install-mpv-bridge.ps1"))
 	protected.GET("/mpv-bridge/uninstall.ps1", mpvBridgeScriptHandler(mpvBridgeUninstall, "uninstall-mpv-bridge.ps1"))
 
-	protected.GET("/library/movies", libraryMoviesHandler(deps.Library))
-	protected.GET("/library/browse", libraryBrowseHandler(deps.Library))
+	browseLibrary := libraryBrowseHandler(deps.Library)
+	protected.GET("/library/movies", browseLibrary)
+	protected.GET("/library/browse", browseLibrary)
 	protected.GET("/library/filter-options", libraryFilterOptionsHandler(deps.Library))
 	protected.GET("/library/top-rated", libraryTopRatedHandler(deps.Library))
 	protected.GET("/library/movies/:id", libraryMovieHandler(deps.Library, deps.Catalogue))
@@ -166,7 +171,7 @@ func NewRouter(deps Dependencies) *gin.Engine {
 	playAPI.POST("/progress", playProgressHandler(deps.Play))
 
 	// Builds the miyabi-mpv:// deep link used by the movie card context menu.
-	protected.GET("/mpv-link", mpvLinkHandler(deps.Play, deps.STRM, deps.Subtitles, deps.STRMToken))
+	protected.GET("/mpv-link", mpvLinkHandler(deps.Play, deps.STRM, deps.Subtitles, deps.Server, deps.STRMToken))
 
 	protected.GET("/history", historyHandler(deps.Play))
 	protected.DELETE("/history", historyClearHandler(deps.Play))
@@ -234,7 +239,7 @@ func installFrontend(router *gin.Engine, frontend fs.FS) {
 	}
 	router.NoRoute(func(c *gin.Context) {
 		if c.Request.URL.Path == "/api" || strings.HasPrefix(c.Request.URL.Path, "/api/") {
-			c.Error(domain.E(domain.KindNotFound, "not found", nil))
+			c.Error(domain.E(domain.KindNotFound, "请求的接口不存在", nil))
 			return
 		}
 		c.Header("Cache-Control", "no-cache")

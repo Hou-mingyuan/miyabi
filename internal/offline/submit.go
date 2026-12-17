@@ -12,6 +12,31 @@ import (
 	"github.com/ppxb/miyabi/internal/pan"
 )
 
+const magnetPrefix = "magnet:?xt=urn:btih:"
+
+// Only a rejection at a known submission boundary can release the remote
+// cancellation guard. The same error kinds also occur during reconciliation.
+type submissionRejection struct{ error }
+
+func (e submissionRejection) Unwrap() error { return e.error }
+
+func isSubmissionRejection(err error) bool {
+	var rejection submissionRejection
+	return errors.As(err, &rejection)
+}
+
+func permanentSubmissionRejection(err error) bool {
+	return isSubmissionRejection(err) && !domain.IsKind(err, domain.KindRateLimited)
+}
+
+func addMagnet(ctx context.Context, sess drive.Session, hash string) (pan.OfflineTask, error) {
+	infoHash, err := sess.AddOffline(ctx, magnetPrefix+hash)
+	if err != nil && !errors.Is(err, drive.ErrSourceChanged) && (pan.IsOfflineRejection(err) || domain.IsKind(err, domain.KindRateLimited)) {
+		return pan.OfflineTask{}, submissionRejection{err}
+	}
+	return pan.OfflineTask{Hash: infoHash}, err
+}
+
 type remoteTaskCache struct {
 	tasks    map[string]pan.OfflineTask
 	complete bool
@@ -48,50 +73,85 @@ func (c *remoteTaskCache) markComplete() {
 	}
 }
 
-// submit handles duplicate history by inspecting its real output. Only a
-// terminal task with confirmed absent video content is removed, never files.
+// A failed task with neither progress nor a location may be a transient listing.
+// Bypass the sync cache once, then let the caller handle the latest status.
+func (service *Service) confirmFailedTask(ctx context.Context, sess drive.Session, remote pan.OfflineTask, cache *remoteTaskCache) (pan.OfflineTask, bool, error) {
+	if remote.Status != pan.OfflineStatusFailed || remote.FileID != "" || !remote.ProgressUnknown {
+		return remote, true, nil
+	}
+	fresh, found, err := service.lookupRemoteTask(ctx, sess, remote.Hash, nil)
+	if found {
+		cache.record(fresh)
+	} else if err == nil {
+		cache.delete(remote.Hash)
+	}
+	return fresh, found, err
+}
+
+// Check task ownership independently of the output: even a missing file
+// doesn't make another directory's history ours to remove.
+func checkRemovalTarget(remote pan.OfflineTask, directoryID string) error {
+	if remote.DirectoryID != "" && remote.DirectoryID != directoryID {
+		return domain.E(domain.KindConflict, "网盘任务位于其他目录", nil)
+	}
+	if remote.FileID != "" || remote.Status == pan.OfflineStatusFailed ||
+		remote.Status == pan.OfflineStatusRunning && !remote.ProgressUnknown && rawProgress(remote) == 0 {
+		return nil
+	}
+	if remote.Status == pan.OfflineStatusDone {
+		return domain.E(domain.KindConflict, "网盘的历史任务未提供资源位置，请先在网盘客户端清理该任务记录", nil)
+	}
+	return domain.E(domain.KindConflict, "网盘任务未提供资源位置，请先在网盘客户端确认下载结果", nil)
+}
+
+// submit reuses active downloads and removes only stale terminal history, never files.
 // The caller holds the account/hash lock, never the shared Pan state lock.
 func (service *Service) submit(ctx context.Context, sess drive.Session, hash string, cache *remoteTaskCache) (pan.OfflineTask, error) {
-	infoHash, err := sess.AddOffline(ctx, "magnet:?xt=urn:btih:"+hash)
-	if err == nil {
-		return pan.OfflineTask{Hash: infoHash}, nil
-	}
+	task, err := addMagnet(ctx, sess, hash)
 	if !errors.Is(err, pan.ErrOfflineExists) {
-		return pan.OfflineTask{}, err
+		return task, err
 	}
 	remote, err := service.findRemoteTask(ctx, sess, hash, cache)
 	if err != nil {
 		return pan.OfflineTask{}, err
 	}
+	remote, found, err := service.confirmFailedTask(ctx, sess, remote, cache)
+	if err != nil {
+		return pan.OfflineTask{}, err
+	}
+	if !found {
+		return pan.OfflineTask{}, domain.E(domain.KindBusy, "暂未确认网盘历史任务状态，请稍后重试", nil)
+	}
 	source := sess.Source()
 	if remote.Status == pan.OfflineStatusWaiting || remote.Status == pan.OfflineStatusRunning {
 		if remote.DirectoryID != source.Directory.ID {
-			return pan.OfflineTask{}, domain.E(domain.KindConflict, "网盘已有该磁力的下载任务，目标目录与当前媒体目录不一致", nil)
+			return pan.OfflineTask{}, submissionRejection{domain.E(domain.KindConflict, "网盘已有该磁力的下载任务，目标目录与当前媒体目录不一致", nil)}
 		}
 		return remote, nil
 	}
 	if remote.Status != pan.OfflineStatusDone && remote.Status != pan.OfflineStatusFailed {
-		return pan.OfflineTask{}, fmt.Errorf("provider returned unknown offline status %d", remote.Status)
+		return pan.OfflineTask{}, fmt.Errorf("网盘返回了未知的离线任务状态 %d", remote.Status)
 	}
-	if remote.FileID == "" {
-		return pan.OfflineTask{}, domain.E(domain.KindConflict, "网盘的历史任务未提供资源位置，请先在网盘客户端清理该任务记录", nil)
+	if err := checkRemovalTarget(remote, source.Directory.ID); err != nil {
+		return pan.OfflineTask{}, submissionRejection{err}
 	}
-	present, err := service.remoteHasVideo(ctx, sess, remote.FileID)
-	if err != nil {
-		return pan.OfflineTask{}, err
-	}
-	if present {
-		if remote.Status == pan.OfflineStatusFailed {
-			return pan.OfflineTask{}, domain.E(domain.KindConflict, "网盘任务失败但目录内仍有视频，请先在网盘客户端确认完整性", nil)
+	if remote.FileID != "" {
+		present, err := service.remoteHasVideo(ctx, sess, remote.FileID)
+		if err != nil {
+			return pan.OfflineTask{}, err
 		}
-		return remote, nil
+		if present {
+			if remote.Status == pan.OfflineStatusFailed {
+				return pan.OfflineTask{}, submissionRejection{domain.E(domain.KindConflict, "网盘任务失败但目录内仍有视频，请先在网盘客户端确认完整性", nil)}
+			}
+			return remote, nil
+		}
 	}
 	if err := sess.RemoveOffline(ctx, remote.Hash); err != nil {
 		return pan.OfflineTask{}, fmt.Errorf("remove stale task history: %w", err)
 	}
 	cache.delete(remote.Hash)
-	infoHash, err = sess.AddOffline(ctx, "magnet:?xt=urn:btih:"+hash)
-	return pan.OfflineTask{Hash: infoHash}, err
+	return addMagnet(ctx, sess, hash)
 }
 
 func (service *Service) findRemoteTask(ctx context.Context, sess drive.Session, hash string, cache *remoteTaskCache) (pan.OfflineTask, error) {

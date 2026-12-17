@@ -27,7 +27,7 @@ export const discoverKeys = {
   tags: (zone: string) => ['discover', 'tags', zone] as const,
   movie: (id: string, javdbID?: string) => ['discover', 'movie', id, javdbID ?? ''] as const,
   magnets: (id: string, code?: string, javdbID?: string) =>
-    ['discover', 'movie', id, 'magnets', code ?? '', javdbID ?? ''] as const
+    ['discover', 'magnets', id, code ?? '', javdbID ?? ''] as const
 }
 
 export const headerSearchKeys = {
@@ -43,7 +43,6 @@ export const historyKeys = {
 export const libraryKeys = {
   all: ['library'] as const,
   detail: (id: number) => ['library', 'detail', id] as const,
-  movies: (page: number) => ['library', 'movies', page] as const,
   browse: (params: unknown) => ['library', 'browse', params] as const,
   topRated: () => ['library', 'top-rated'] as const,
   filterOptions: ['library', 'filter-options'] as const,
@@ -52,7 +51,6 @@ export const libraryKeys = {
   // Lists that render card badges (finished, has_subtitle). Progress and
   // subtitle changes refresh these instead of every library query.
   cards: [
-    ['library', 'movies'],
     ['library', 'browse'],
     ['library', 'top-rated']
   ] as const
@@ -95,6 +93,7 @@ export const settingsKeys = {
   sources: ['settings', 'sources'] as const,
   magnetSources: ['settings', 'magnet-sources'] as const,
   emby: ['settings', 'emby'] as const,
+  server: ['settings', 'server'] as const,
   network: ['settings', 'network'] as const,
   subscription: ['settings', 'subscription'] as const,
   javdb: ['settings', 'javdb'] as const,
@@ -120,6 +119,7 @@ export const subtitleKeys = {
   all: ['subtitles'] as const,
   tracks: (movieID: number) => ['subtitles', movieID, 'tracks'] as const,
   search: (movieID: number) => ['subtitles', movieID, 'search'] as const,
+  preview: (movieID: number, url?: string) => ['subtitles', movieID, 'preview', url] as const,
   cues: (movieID: number, trackID: number) => ['subtitles', movieID, 'cues', trackID] as const
 }
 

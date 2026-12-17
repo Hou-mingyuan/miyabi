@@ -37,6 +37,7 @@ import (
 	"github.com/ppxb/miyabi/internal/offline"
 	"github.com/ppxb/miyabi/internal/playback"
 	"github.com/ppxb/miyabi/internal/projectjav"
+	"github.com/ppxb/miyabi/internal/settings"
 	"github.com/ppxb/miyabi/internal/source"
 	"github.com/ppxb/miyabi/internal/strm"
 	"github.com/ppxb/miyabi/internal/subtitle"
@@ -46,6 +47,7 @@ import (
 
 const (
 	offlineSyncInterval  = 30 * time.Second
+	autoDownloadInterval = time.Minute
 	monitorCheckInterval = 5 * time.Minute
 	// Actor backfill imports one page per tick, far below the daily check.
 	actorBackfillInterval = time.Minute
@@ -134,6 +136,8 @@ func New(ctx context.Context, cfg *config.Config, logger *slog.Logger) (_ *App, 
 	// Saving sources queues an incremental scan from the source service, which
 	// is constructed first because the library reads its source list.
 	sourceSvc.SetSyncScheduler(libSvc)
+	// Watch history follows the same visible library sources as the browse lists.
+	playSvc.SetFileScope(libSvc.FileScope)
 	javbusClient, err := javbus.New(javbus.Options{Proxy: networkSvc.ProxyManager()})
 	if err != nil {
 		return nil, err
@@ -211,20 +215,22 @@ func New(ctx context.Context, cfg *config.Config, logger *slog.Logger) (_ *App, 
 		actors.NewAVLeague(networkSvc.ProxyManager()),
 		actors.NewMinNano(networkSvc.ProxyManager()),
 	)
+	// Actors without a movie in the visible library sources stay out of the catalog.
+	actorsSvc.SetFileScope(libSvc.FileScope)
 	monitorSvc := monitor.New(store.Client, catalogueSvc, fanza, followedActor(actorsSvc), taskSvc)
 	monitorSvc.SetActorIDResolver(catalogueSvc)
 	if err := monitorSvc.MigrateWorkKeys(ctx); err != nil {
 		return nil, fmt.Errorf("migrate subscription work keys: %w", err)
 	}
 	embySvc, err := emby.NewService(ctx, store.Client, emby.Config{
-		LocalDir:  cfg.EmbyDir,
-		PublicURL: cfg.PublicURL,
+		LocalDir: cfg.EmbyDir,
 	}, emby.Dependencies{
 		GFriends:          gfriendsClient,
 		Media:             metadataSvc,
 		Avatars:           actorsSvc,
 		ExportManager:     exportMgr,
 		ScheduleLocalScan: libSvc.ScheduleLocalScan,
+		DefaultPublicURL:  cfg.PublicURL,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("initialize emby service: %w", err)
@@ -256,6 +262,7 @@ func New(ctx context.Context, cfg *config.Config, logger *slog.Logger) (_ *App, 
 		Drive:          driveSvc,
 		Offline:        offlineSvc,
 		Monitor:        monitorSvc,
+		Settings:       settings.NewStore(store.Client),
 		Library:        libSvc,
 		Play:           playSvc,
 		STRM:           strm.New(store.Client, driveSvc),
@@ -266,6 +273,7 @@ func New(ctx context.Context, cfg *config.Config, logger *slog.Logger) (_ *App, 
 		Logs:           maintenanceSvc,
 		Network:        networkSvc,
 		Emby:           embySvc,
+		Server:         embySvc,
 		JavDB:          catalogueSvc,
 		Sources:        sourceSvc,
 		Actors:         actorsSvc,
@@ -378,6 +386,9 @@ func (a *App) Run(ctx context.Context) error {
 	})
 	workers.Go(func() {
 		tasks.RunPeriodic(ctx, a.logger, "monitor", monitorCheckInterval, nil, a.monitors.Check)
+	})
+	workers.Go(func() {
+		tasks.RunPeriodic(ctx, a.logger, "auto download", autoDownloadInterval, nil, a.offline.AutoDownload)
 	})
 	workers.Go(func() {
 		tasks.RunPeriodic(ctx, a.logger, "actor backfill", actorBackfillInterval, nil, a.monitors.Backfill)

@@ -2,10 +2,14 @@ package playback
 
 import (
 	"context"
+	dbsql "database/sql"
+	"errors"
 	"fmt"
 	"math"
 	"time"
 
+	"entgo.io/ent/dialect/sql"
+	"github.com/google/uuid"
 	"github.com/ppxb/miyabi/internal/database"
 	"github.com/ppxb/miyabi/internal/domain"
 	"github.com/ppxb/miyabi/internal/drive"
@@ -14,6 +18,7 @@ import (
 	"github.com/ppxb/miyabi/internal/ent/file"
 	"github.com/ppxb/miyabi/internal/ent/movie"
 	"github.com/ppxb/miyabi/internal/ent/panaccount"
+	"github.com/ppxb/miyabi/internal/ent/predicate"
 	"github.com/ppxb/miyabi/internal/ent/watchhistory"
 	"github.com/ppxb/miyabi/internal/movieflags"
 )
@@ -44,13 +49,22 @@ func (service *Service) Resume(ctx context.Context, movieID int) (*domain.WatchR
 // SaveProgress validates the file and upserts the movie's playback progress and
 // the extensible playback settings (speed, rendition, ...). A nil settings keeps
 // whatever was stored before.
-func (service *Service) SaveProgress(ctx context.Context, movieID int, fileID string, position, duration float64, settings *domain.PlaybackSettings) error {
+func (service *Service) SaveProgress(ctx context.Context, movieID int, fileID string, position, duration float64, settings *domain.PlaybackSettings, versions ...domain.PlaybackProgressVersion) error {
 	if movieID <= 0 || fileID == "" || position < 0 || duration <= 0 ||
 		math.IsNaN(position) || math.IsInf(position, 0) || math.IsNaN(duration) || math.IsInf(duration, 0) {
 		return domain.E(domain.KindInvalid, "观看进度无效", nil)
 	}
 	position = math.Min(position, duration)
 	now := time.Now().UTC()
+	var version domain.PlaybackProgressVersion
+	if len(versions) > 0 {
+		version = versions[0]
+		generation, err := uuid.Parse(version.Generation)
+		if err != nil || generation.Version() != 7 || version.Sequence < 1 || version.Sequence > 9007199254740991 {
+			return domain.E(domain.KindInvalid, "播放进度版本无效", nil)
+		}
+		version.Generation = generation.String()
+	}
 
 	// Merge and upsert in one transaction so a concurrent save cannot interleave
 	// between reading the stored settings and writing the merged blob.
@@ -78,17 +92,31 @@ func (service *Service) SaveProgress(ctx context.Context, movieID int, fileID st
 		merged = mergePlaybackSettings(existing, settings)
 	}
 	create := tx.WatchHistory.Create().
-		SetMovieID(movieID).SetFileID(fileID).SetPosition(position).SetDuration(duration).SetWatchedAt(now)
+		SetMovieID(movieID).SetFileID(fileID).SetPosition(position).SetDuration(duration).SetWatchedAt(now).
+		SetProgressGeneration(version.Generation).SetProgressSequence(version.Sequence)
 	if merged != nil {
 		create.SetSettings(merged)
 	}
-	if err := create.OnConflictColumns(watchhistory.FieldMovieID).
+	// Compare in the upsert itself: a late heartbeat must not overwrite a
+	// pagehide snapshot, even after the proxy playback session was released.
+	newer := sql.Or(
+		sql.LT(watchhistory.FieldProgressGeneration, version.Generation),
+		sql.And(sql.EQ(watchhistory.FieldProgressGeneration, version.Generation),
+			sql.LT(watchhistory.FieldProgressSequence, version.Sequence)),
+	)
+	if version.Generation == "" {
+		// Old clients can still save untouched history, but cannot overwrite
+		// a versioned snapshot whose ordering they cannot express.
+		newer = sql.EQ(watchhistory.FieldProgressGeneration, "")
+	}
+	if err := create.OnConflict(sql.ConflictColumns(watchhistory.FieldMovieID), sql.UpdateWhere(newer)).
 		Update(func(update *ent.WatchHistoryUpsert) {
 			update.SetFileID(fileID).SetPosition(position).SetDuration(duration).SetWatchedAt(now)
+			update.SetProgressGeneration(version.Generation).SetProgressSequence(version.Sequence)
 			if merged != nil {
 				update.SetSettings(merged)
 			}
-		}).Exec(ctx); err != nil {
+		}).Exec(ctx); err != nil && !errors.Is(err, dbsql.ErrNoRows) {
 		return fmt.Errorf("save watch progress: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -138,7 +166,19 @@ func mergePlaybackSettings(base, incoming *domain.PlaybackSettings) *domain.Play
 // History lists watched movies newest first.
 func (service *Service) History(ctx context.Context, page int) (domain.WatchHistoryPage, error) {
 	result := domain.WatchHistoryPage{Items: []domain.WatchHistoryItem{}, Page: page, Limit: HistoryPageSize}
-	query := service.database.WatchHistory.Query().Where(watchhistory.HasMovie())
+	preds := []predicate.WatchHistory{watchhistory.HasMovie()}
+	var fileScope predicate.File
+	if service.fileScope != nil {
+		scope, err := service.fileScope(ctx)
+		if err != nil {
+			return result, fmt.Errorf("resolve library scope: %w", err)
+		}
+		if scope != nil {
+			fileScope = scope
+			preds = append(preds, watchhistory.HasMovieWith(movie.HasFilesWith(scope)))
+		}
+	}
+	query := service.database.WatchHistory.Query().Where(preds...)
 	total, err := query.Clone().Count(ctx)
 	if err != nil {
 		return result, fmt.Errorf("count watch history: %w", err)
@@ -189,7 +229,11 @@ func (service *Service) History(ctx context.Context, page int) (domain.WatchHist
 			mounted[[2]string{account.AccountID, account.DirectoryID}] = true
 		}
 	}
-	flags, err := movieflags.Load(ctx, service.database, ids, providers, mounted)
+	var flagScope []predicate.File
+	if fileScope != nil {
+		flagScope = []predicate.File{fileScope}
+	}
+	flags, err := movieflags.Load(ctx, service.database, ids, providers, mounted, flagScope...)
 	if err != nil {
 		return result, err
 	}

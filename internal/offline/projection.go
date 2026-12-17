@@ -207,7 +207,7 @@ func (service *Service) submissions(ctx context.Context, records []*ent.OfflineD
 		item.CanSwitch = item.CanCancel
 		if state := record.Recovery; state != nil {
 			item.AttemptCount, item.SwitchReason = len(state.Attempts), state.Reason
-			item.CanSwitch = item.CanSwitch && state.Action == ""
+			item.CanSwitch = item.CanSwitch && state.Action == "" && !state.SubmissionRejected && !state.SubmissionStarted
 			if state.RetryAt.After(service.now()) && item.CanCancel {
 				item.RetryAt = &state.RetryAt
 			}
@@ -222,7 +222,7 @@ func (service *Service) submissions(ctx context.Context, records []*ent.OfflineD
 				item.DownloadState = "exhausted"
 			case state.Stalled:
 				item.DownloadState = "stalled"
-			case state.RemoteStatus == pan.OfflineStatusWaiting:
+			case record.Status == offlinedownload.StatusRunning && state.RemoteStatus == pan.OfflineStatusWaiting:
 				item.DownloadState = "queued"
 			}
 			if item.RetryAt != nil {
@@ -237,13 +237,9 @@ func (service *Service) submissions(ctx context.Context, records []*ent.OfflineD
 			continue
 		}
 		if record.ScanTaskID != 0 {
+			// A missing historical workflow leaves the phase to the file index below.
 			scan, found := scans[record.ScanTaskID]
-			if !found {
-				return nil, fmt.Errorf("scan task %d for download %d was not found", record.ScanTaskID, record.ID)
-			}
-			if scan.Status == string(task.StatusQueued) || scan.Status == string(task.StatusRunning) {
-				item.Processing = true
-			}
+			item.Processing = found && (scan.Status == string(task.StatusQueued) || scan.Status == string(task.StatusRunning))
 		} else if record.Status == offlinedownload.StatusDone && (record.FileID != "" || record.AwaitingLocation) {
 			// Remote completion may arrive before its file location. Keep the
 			// indexing workflow active without presenting it as a download.

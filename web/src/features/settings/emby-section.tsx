@@ -17,7 +17,6 @@ interface EmbyFormData {
   api_key: string
   media_path: string
   sync_actors: boolean
-  public_url: string
 }
 
 function configToFormData(config: EmbyConfig): EmbyFormData {
@@ -26,14 +25,12 @@ function configToFormData(config: EmbyConfig): EmbyFormData {
     server_url: config.server_url,
     api_key: config.api_key,
     media_path: config.media_path,
-    sync_actors: config.sync_actors ?? true,
-    public_url: config.public_url ?? ''
+    sync_actors: config.sync_actors ?? true
   }
 }
 
 export function EmbySection() {
   const emby = useEmbyConfig()
-  const [resetToken, setResetToken] = useState(0)
 
   return (
     <SettingsSection icon={<TvMinimalIcon />} title="Emby">
@@ -42,23 +39,20 @@ export function EmbySection() {
           后端服务暂不可用，无法读取 Emby 配置。
         </InlineError>
       ) : null}
-      {emby.isPending ? <SettingsLoading rows={6} /> : null}
-      {emby.data ? (
-        <EmbyForm
-          key={resetToken}
-          config={emby.data}
-          onSaved={() => setResetToken(token => token + 1)}
-        />
-      ) : null}
+      {emby.isPending ? <SettingsLoading rows={5} /> : null}
+      {emby.data ? <EmbyForm config={emby.data} /> : null}
     </SettingsSection>
   )
 }
 
-function EmbyForm({ config, onSaved }: { config: EmbyConfig; onSaved: () => void }) {
+function EmbyForm({ config }: { config: EmbyConfig }) {
   const updateConfig = useUpdateEmbyConfig()
   const testConfig = useTestEmbyConfig()
 
-  const { initial, form, isDirty, updateField } = useSettingsForm(config, configToFormData)
+  const { initial, form, isDirty, updateFields, resetFields, reset } = useSettingsForm(
+    config,
+    configToFormData
+  )
   const [errors, setErrors] = useState<{ server_url?: string; api_key?: string }>({})
 
   const disabled = updateConfig.isPending
@@ -81,16 +75,11 @@ function EmbyForm({ config, onSaved }: { config: EmbyConfig; onSaved: () => void
 
   function handleToggle(checked: boolean) {
     setErrors({})
-    updateField('enabled', checked)
-    if (checked || !config.enabled) return
+    if (checked) return updateFields({ enabled: true })
 
-    updateConfig.mutate(
-      { ...config, enabled: false },
-      {
-        onSuccess: onSaved,
-        onError: () => updateField('enabled', true)
-      }
-    )
+    resetFields('enabled')
+    if (!config.enabled) return
+    updateConfig.mutate({ ...config, enabled: false }, { onSuccess: reset })
   }
 
   function handleTest() {
@@ -115,14 +104,13 @@ function EmbyForm({ config, onSaved }: { config: EmbyConfig; onSaved: () => void
       server_url: values.server_url,
       api_key: values.api_key,
       media_path: form.media_path.trim(),
-      sync_actors: form.sync_actors,
-      public_url: form.public_url.trim()
+      sync_actors: form.sync_actors
     }
 
     updateConfig.mutate(payload, {
       onSuccess: () => {
         toast.success(config.enabled ? 'Emby 设置已保存' : '已开启 Emby')
-        onSaved()
+        reset()
       }
     })
   }
@@ -155,7 +143,7 @@ function EmbyForm({ config, onSaved }: { config: EmbyConfig; onSaved: () => void
               checked={form.sync_actors}
               disabled={disabled}
               aria-label="同步演员头像"
-              onCheckedChange={checked => updateField('sync_actors', checked)}
+              onCheckedChange={checked => updateFields({ sync_actors: checked })}
             />
           </SettingRow>
 
@@ -171,21 +159,9 @@ function EmbyForm({ config, onSaved }: { config: EmbyConfig; onSaved: () => void
               disabled={disabled}
               aria-invalid={Boolean(errors.server_url)}
               onChange={e => {
-                updateField('server_url', e.target.value)
+                updateFields({ server_url: e.target.value, api_key: form.api_key })
                 clearError('server_url')
               }}
-            />
-          </SettingRow>
-
-          <SettingRow
-            title="Miyabi 对外服务地址"
-            description="生成 STRM 播放文件时写入的对外地址，供播放器直接访问。留空自动使用局域网 IP"
-          >
-            <Input
-              value={form.public_url}
-              placeholder="http://<局域网IP>:8080"
-              disabled={disabled}
-              onChange={e => updateField('public_url', e.target.value)}
             />
           </SettingRow>
 
@@ -201,7 +177,7 @@ function EmbyForm({ config, onSaved }: { config: EmbyConfig; onSaved: () => void
               disabled={disabled}
               aria-invalid={Boolean(errors.api_key)}
               onChange={e => {
-                updateField('api_key', e.target.value)
+                updateFields({ server_url: form.server_url, api_key: e.target.value })
                 clearError('api_key')
               }}
             />
@@ -215,7 +191,7 @@ function EmbyForm({ config, onSaved }: { config: EmbyConfig; onSaved: () => void
               value={form.media_path}
               placeholder="/media"
               disabled={disabled}
-              onChange={e => updateField('media_path', e.target.value)}
+              onChange={e => updateFields({ media_path: e.target.value })}
             />
           </SettingRow>
 

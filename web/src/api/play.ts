@@ -27,11 +27,14 @@ export type PlaybackResume = {
 
 export type Playback = {
   id: string
+  progress_generation?: string
   file_id: string
   sources: PlaySource[]
   source: LibrarySource
   resume?: PlaybackResume
 }
+
+export type PlaybackProgressVersion = { generation: string; sequence: number }
 
 export function savePlaybackProgress(
   movieID: number,
@@ -39,7 +42,7 @@ export function savePlaybackProgress(
   position: number,
   duration: number,
   settings?: PlaybackSettings,
-  options?: { keepalive?: boolean }
+  options?: { keepalive?: boolean; version?: PlaybackProgressVersion }
 ) {
   return apiPost(
     '/api/play/progress',
@@ -48,9 +51,10 @@ export function savePlaybackProgress(
       file_id: fileID,
       position,
       duration,
-      settings
+      settings,
+      ...(options?.version ? { version: options.version } : {})
     },
-    options
+    { keepalive: options?.keepalive }
   )
 }
 
@@ -60,11 +64,18 @@ const options = {
 } as const
 
 // A playback session is released on the server when its query unmounts.
+export function releasePlayback(id: string) {
+  // keepalive lets the release finish while the page unloads.
+  return apiDelete<void>(`/api/play/${id}`, { keepalive: true }).catch(error => {
+    console.warn(`Failed to release playback session ${id}`, error)
+  })
+}
+
 function useReleasePlayback(id: string | undefined) {
   useEffect(() => {
     if (!id) return
     return () => {
-      void apiDelete(`/api/play/${id}`).catch(() => {})
+      void releasePlayback(id)
     }
   }, [id])
 }
@@ -81,11 +92,19 @@ export function usePlayQualities(fileID: string | undefined, enabled: boolean) {
   return query
 }
 
-export type MpvLink = { url: string; video_url?: string; relay_url?: string }
+export type MpvLink = {
+  url: string
+  video_url?: string
+  relay_url?: string
+  subtitle_url?: string
+}
 
-/** Build the miyabi-mpv:// deep link for a movie's primary file and subtitle. */
+/** Build the external player link for a movie's primary file and subtitle. */
 export function fetchMpvLink(movieID: number) {
-  return apiGet<MpvLink>('/api/mpv-link', { movie_id: movieID })
+  return apiGet<MpvLink>('/api/mpv-link', {
+    movie_id: movieID,
+    origin: window.location.origin
+  })
 }
 
 export function useStartMoviePlayback(movieID: number | null) {

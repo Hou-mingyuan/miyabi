@@ -42,8 +42,8 @@ export function apiPost<T>(path: string, body?: unknown, options?: RequestOption
   return requestJSON<T>(path, 'POST', body, options)
 }
 
-export function apiDelete<T>(path: string): Promise<T> {
-  return request<T>(path, { method: 'DELETE' })
+export function apiDelete<T>(path: string, options?: RequestOptions): Promise<T> {
+  return request<T>(path, { method: 'DELETE', ...options })
 }
 
 export function apiPut<T>(path: string, body: unknown): Promise<T> {
@@ -94,7 +94,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   })
 
   if (!response.ok) {
-    let message = response.statusText || `请求失败（HTTP ${response.status}）`
+    let message = `请求失败（HTTP ${response.status}）`
     let code: string | undefined
     try {
       const payload: unknown = await response.json()

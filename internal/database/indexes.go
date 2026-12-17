@@ -3,7 +3,34 @@ package database
 import (
 	"context"
 	"database/sql"
+	"fmt"
 )
+
+// createIndexes installs the indexes and triggers that Ent's schema cannot
+// express: task reuse/workflow lookup, pending offline recovery, and the
+// reverse movie-actor lookup.
+func createIndexes(ctx context.Context, db *sql.DB) error {
+	if err := createTaskIndexes(ctx, db); err != nil {
+		return fmt.Errorf("initialize database indexes: %w", err)
+	}
+	if _, err := db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS offline_pending_recovery
+		ON offline_downloads(account_id, directory_id, id) WHERE `+OfflineRecoveryFilter); err != nil {
+		return fmt.Errorf("index pending offline downloads: %w", err)
+	}
+	if err := createMovieActorIndex(ctx, db); err != nil {
+		return fmt.Errorf("initialize join table indexes: %w", err)
+	}
+	return nil
+}
+
+// Ent only creates the (movie_id, actor_id) primary key for the join table.
+// The actor catalog counts movies from the actor side, so it needs the reverse
+// (actor_id, movie_id) index; the trailing movie_id keeps the count covering.
+func createMovieActorIndex(ctx context.Context, db *sql.DB) error {
+	_, err := db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS movie_actors_actor_id
+		ON movie_actors (actor_id, movie_id)`)
+	return err
+}
 
 // Ent manages field indexes. The workflow indexes also depend on JSON fields.
 func createTaskIndexes(ctx context.Context, db *sql.DB) error {
