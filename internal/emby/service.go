@@ -20,8 +20,9 @@ import (
 	"github.com/ppxb/miyabi/internal/settings"
 )
 
-// Service manages communication, configuration persistence, and batch notification to Emby.
+// Service manages communication, configuration persistence, and batch notification to one media server.
 type Service struct {
+	kind              string
 	db                *ent.Client
 	mu                sync.RWMutex
 	cfg               Config
@@ -37,6 +38,7 @@ type Service struct {
 	updateMu          sync.Mutex
 	rewriteCancel     context.CancelFunc // guarded by updateMu
 	scheduleLocalScan func(context.Context) error
+	rewriteNotifier   func(context.Context, string) error // guarded by mu
 }
 
 type Dependencies struct {
@@ -49,17 +51,23 @@ type Dependencies struct {
 	DefaultPublicURL string
 }
 
-// NewService restores configuration and installs dependencies before starting workers.
+// NewService restores Emby configuration and installs dependencies before starting workers.
 func NewService(ctx context.Context, db *ent.Client, initial Config, deps Dependencies) (*Service, error) {
-	loaded, found, err := database.LoadSetting[Config](ctx, db, SettingKey)
+	return NewServerService(ctx, TypeEmby, db, initial, deps)
+}
+
+// NewServerService restores configuration for one media server type.
+func NewServerService(ctx context.Context, kind string, db *ent.Client, initial Config, deps Dependencies) (*Service, error) {
+	kind = normalizeKind(kind)
+	loaded, found, err := database.LoadSetting[Config](ctx, db, SettingKeyFor(kind))
 	if err != nil {
-		return nil, fmt.Errorf("load emby setting: %w", err)
+		return nil, fmt.Errorf("load %s setting: %w", serverLabel(kind), err)
 	}
 
 	cfg := initial
 	if found {
 		cfg = loaded
-		if cfg.LocalDir == "" {
+		if cfg.LocalDir == "" || kind == TypeJellyfin {
 			cfg.LocalDir = initial.LocalDir
 		}
 	}
@@ -67,18 +75,19 @@ func NewService(ctx context.Context, db *ent.Client, initial Config, deps Depend
 	if defaultPublicURL == "" && deps.ExportManager != nil {
 		defaultPublicURL = strings.TrimRight(strings.TrimSpace(deps.ExportManager.Config().PublicURL), "/")
 	}
-	publicURL, err := loadPublicURL(ctx, db, defaultPublicURL)
+	publicURL, err := loadPublicURL(ctx, db, defaultPublicURL, kind)
 	if err != nil {
 		return nil, err
 	}
 
 	subCtx, cancel := context.WithCancel(context.Background())
 	s := &Service{
+		kind:              kind,
 		db:                db,
 		cfg:               cfg,
 		defaultPublicURL:  defaultPublicURL,
 		publicURL:         publicURL,
-		client:            newEmbyClient(),
+		client:            newClientFor(kind),
 		wakeNotifications: make(chan struct{}, 1),
 		ctx:               subCtx,
 		cancel:            cancel,
@@ -103,6 +112,39 @@ func NewService(ctx context.Context, db *ent.Client, initial Config, deps Depend
 	}
 
 	return s, nil
+}
+
+func (s *Service) serverKind() string { return normalizeKind(s.kind) }
+
+func (s *Service) serverLabel() string { return serverLabel(s.serverKind()) }
+
+func (s *Service) setLocalDir(dir string) {
+	s.mu.Lock()
+	s.cfg.LocalDir = dir
+	s.mu.Unlock()
+}
+
+func (s *Service) setPublicURL(url string) {
+	s.mu.Lock()
+	s.publicURL = url
+	s.mu.Unlock()
+}
+
+// setRewriteNotifier routes rewrite notifications through the owning Targets.
+func (s *Service) setRewriteNotifier(notify func(context.Context, string) error) {
+	s.mu.Lock()
+	s.rewriteNotifier = notify
+	s.mu.Unlock()
+}
+
+func (s *Service) notifyRewrite(ctx context.Context, path string) error {
+	s.mu.RLock()
+	notify := s.rewriteNotifier
+	s.mu.RUnlock()
+	if notify == nil {
+		return s.NotifyUpdated(ctx, path)
+	}
+	return notify(ctx, path)
 }
 
 // Close makes a final delivery attempt; outstanding updates remain in the database.
@@ -162,28 +204,38 @@ func (s *Service) UpdatePublicURL(ctx context.Context, raw string) (string, erro
 
 // UpdateConfig validates and persists the new configuration to the database.
 func (s *Service) UpdateConfig(ctx context.Context, cfg Config) error {
+	return s.updateConfig(ctx, cfg, nil)
+}
+
+// updateConfig applies the configuration and invokes afterApply as soon as it
+// is live, before any rewrite or scan notification can observe it.
+func (s *Service) updateConfig(ctx context.Context, cfg Config, afterApply func(Config)) error {
 	s.updateMu.Lock()
 	defer s.updateMu.Unlock()
 	s.mu.Lock()
-	if cfg.LocalDir == "" {
+	// Jellyfin shares Emby's export directory; local_dir is not its own setting.
+	if cfg.LocalDir == "" || s.serverKind() == TypeJellyfin {
 		cfg.LocalDir = s.cfg.LocalDir
 	}
 	oldServerURL := s.cfg.ServerURL
 	token := s.exportMgr.Config().STRMToken
 	s.mu.Unlock()
 
-	if err := cfg.Normalize(); err != nil {
+	if err := cfg.normalize(s.serverKind()); err != nil {
 		return err
 	}
 
-	if err := database.SaveSetting(ctx, s.db, SettingKey, cfg); err != nil {
-		return fmt.Errorf("save emby setting: %w", err)
+	if err := database.SaveSetting(ctx, s.db, SettingKeyFor(s.serverKind()), cfg); err != nil {
+		return fmt.Errorf("save %s setting: %w", s.serverLabel(), err)
 	}
 
 	s.mu.Lock()
 	s.cfg = cfg
 	exportMgr := s.exportMgr
 	s.mu.Unlock()
+	if afterApply != nil {
+		afterApply(cfg)
+	}
 	s.actors.reconfigure(oldServerURL != cfg.ServerURL)
 
 	if exportMgr != nil && cfg.LocalDir != "" {
@@ -201,7 +253,7 @@ func (s *Service) UpdateConfig(ctx context.Context, cfg Config) error {
 
 	if s.scheduleLocalScan != nil {
 		if err := s.scheduleLocalScan(ctx); err != nil {
-			return domain.E(domain.KindBusy, "Emby 设置已保存，但本地扫描入队失败，请重新保存重试", err)
+			return domain.E(domain.KindBusy, fmt.Sprintf("%s 设置已保存，但本地扫描入队失败，请重新保存重试", s.serverLabel()), err)
 		}
 	}
 	return s.RetryPending(ctx)
@@ -213,12 +265,12 @@ type legacyPublicURLConfig struct {
 
 // loadPublicURL reads the standalone external address setting, migrating the
 // value stored inside older Emby configs when the new setting is absent.
-func loadPublicURL(ctx context.Context, db *ent.Client, defaultURL string) (string, error) {
+func loadPublicURL(ctx context.Context, db *ent.Client, defaultURL, kind string) (string, error) {
 	serverCfg, found, err := settings.LoadServer(ctx, db)
 	if err != nil {
 		return "", fmt.Errorf("load server setting: %w", err)
 	}
-	if !found {
+	if !found && normalizeKind(kind) == TypeEmby {
 		legacy, legacyFound, err := database.LoadSetting[legacyPublicURLConfig](ctx, db, SettingKey)
 		if err != nil {
 			return "", fmt.Errorf("load legacy public URL: %w", err)
@@ -274,8 +326,8 @@ func (s *Service) startSTRMRewrite(mgr *export.Manager, cfg export.Config) {
 			slog.Error("failed to rewrite STRM files", "error", err)
 		} else if count > 0 {
 			slog.Info("rewrote STRM files", "count", count)
-			if err := s.NotifyUpdated(ctx, cfg.EmbyDir); err != nil && !errors.Is(err, context.Canceled) {
-				slog.Error("persist Emby notification", "error", err)
+			if err := s.notifyRewrite(ctx, cfg.EmbyDir); err != nil && !errors.Is(err, context.Canceled) {
+				slog.Error("persist media server notification", "error", err)
 			}
 		}
 	}()
@@ -283,7 +335,7 @@ func (s *Service) startSTRMRewrite(mgr *export.Manager, cfg export.Config) {
 
 // Test validates connection parameters by querying /System/Info.
 func (s *Service) Test(ctx context.Context, cfg Config) (ServerInfo, error) {
-	if err := cfg.normalizeConnection(true); err != nil {
+	if err := cfg.normalizeConnection(s.serverKind(), true); err != nil {
 		return ServerInfo{}, err
 	}
 	return s.client.ping(ctx, cfg)

@@ -73,7 +73,10 @@ func (s *Service) finishFiles(ctx context.Context, movieID int, notifyDir string
 	delete(s.files, movieID)
 	s.filesMu.Unlock()
 	if notifyDir != "" && s.notifier != nil {
-		_ = s.notifier.NotifyUpdated(ctx, notifyDir)
+		if err := s.notifier.NotifyUpdated(ctx, notifyDir); err != nil {
+			slog.WarnContext(ctx, "notify media server after subtitle change failed",
+				"movie_id", movieID, "path", notifyDir, "error", err)
+		}
 	}
 }
 
@@ -129,7 +132,13 @@ func (s *Service) Search(ctx context.Context, movieID int) ([]Offer, error) {
 			break
 		}
 	}
-	candidates := s.finder.Search(ctx, record.Code, uncensored)
+	candidates, err := s.finder.Search(ctx, record.Code, uncensored)
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		return nil, domain.E(domain.KindUpstream, "字幕搜索失败，请稍后重试", err)
+	}
 	offers := make([]Offer, 0, len(candidates))
 	for _, candidate := range candidates {
 		offers = append(offers, Offer{
@@ -304,18 +313,26 @@ func (s *Service) Delete(ctx context.Context, movieID, trackID int) error {
 	if track.SourceURL == "" {
 		return domain.E(domain.KindInvalid, "本地字幕请在其所在目录中管理", nil)
 	}
-	if err := removeFile(track.StoragePath); err != nil {
+	if err := s.db.Subtitle.DeleteOne(track).Exec(ctx); err != nil {
 		return err
+	}
+	// The record is gone, so cleanup is best-effort: a leftover file is
+	// overwritten by the next download and must not turn a completed delete
+	// into a retry that can only return not found.
+	if err := removeFile(track.StoragePath); err != nil {
+		slog.WarnContext(ctx, "remove subtitle file after delete failed",
+			"movie_id", movieID, "track_id", trackID, "error", err)
 	}
 	if dir := s.exportMovieDir(code); dir != "" {
 		if exported := exportPath(dir, code, trackKind(track)); exported != track.StoragePath {
 			if err := removeFile(exported); err != nil {
-				return err
+				slog.WarnContext(ctx, "remove exported subtitle after delete failed",
+					"movie_id", movieID, "track_id", trackID, "error", err)
 			}
 		}
 		notifyDir = dir
 	}
-	return s.db.Subtitle.DeleteOne(track).Exec(ctx)
+	return nil
 }
 
 // SyncExport copies a movie's downloaded tracks beside its exported .strm,

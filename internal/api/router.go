@@ -13,7 +13,9 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/ppxb/miyabi/internal/domain"
+	"github.com/ppxb/miyabi/internal/emby"
 	mediaimage "github.com/ppxb/miyabi/internal/image"
+	"github.com/ppxb/miyabi/internal/mediapath"
 )
 
 type Dependencies struct {
@@ -31,10 +33,11 @@ type Dependencies struct {
 	Tasks          TaskManager
 	Artwork        ArtworkReader
 	Images         *mediaimage.Cache
+	ImageSigner    *ImageSigner
 	Maintenance    MaintenanceManager
 	Logs           LogReader
 	Network        NetworkManager
-	Emby           EmbyManager
+	MediaServers   MediaServerManager
 	Server         ServerSettings
 	JavDB          JavDBManager
 	Sources        SourceManager
@@ -48,6 +51,13 @@ type Dependencies struct {
 // NewRouter requires an Access gate, including when password protection is disabled.
 func NewRouter(deps Dependencies) *gin.Engine {
 	router := gin.New()
+	if deps.ImageSigner == nil {
+		signer, err := newEphemeralImageSigner()
+		if err != nil {
+			panic(err)
+		}
+		deps.ImageSigner = signer
+	}
 
 	if err := router.SetTrustedProxies(deps.TrustedProxies); err != nil {
 		// Config validation should prevent this; fall back to trusting no proxy.
@@ -63,6 +73,7 @@ func NewRouter(deps Dependencies) *gin.Engine {
 		errorMiddleware(deps.Logger),
 		securityHeadersMiddleware(),
 		requestBodyLimitMiddleware(maxRequestBodySize),
+		imageSigningMiddleware(deps.ImageSigner),
 	)
 
 	loginLimiter := newLoginRateLimiter(5, 5*time.Minute, 24*time.Hour)
@@ -87,16 +98,16 @@ func NewRouter(deps Dependencies) *gin.Engine {
 		}
 		relayHandler(c)
 	}
-	media.GET("/strm/play/:fileID", strmHandler)
-	media.HEAD("/strm/play/:fileID", strmHandler)
-	media.GET("/strm/play/:fileID/*filename", strmHandler)
-	media.HEAD("/strm/play/:fileID/*filename", strmHandler)
+	media.GET(mediapath.STRMPlayRoute, strmHandler)
+	media.HEAD(mediapath.STRMPlayRoute, strmHandler)
+	media.GET(mediapath.STRMPlayFilenameRoute, strmHandler)
+	media.HEAD(mediapath.STRMPlayFilenameRoute, strmHandler)
 
 	// External players cannot send the session cookie; serve a subtitle as
 	// UTF-8 text using the same token policy as the STRM relay.
-	media.GET("/subtitle-file/:trackID", subtitleFileHandler(deps.Subtitles))
-	media.GET("/play-local/:fileID", localHandler)
-	media.HEAD("/play-local/:fileID", localHandler)
+	media.GET(mediapath.SubtitleFileRoute, subtitleFileHandler(deps.Subtitles))
+	media.GET(mediapath.LocalPlayRoute, localHandler)
+	media.HEAD(mediapath.LocalPlayRoute, localHandler)
 
 	protected := api.Group("", authMiddleware(deps.Access))
 
@@ -114,9 +125,12 @@ func NewRouter(deps Dependencies) *gin.Engine {
 	settingsAPI.PUT("/network", networkUpdateHandler(deps.Network))
 	settingsAPI.GET("/server", serverSettingsGetHandler(deps.Server))
 	settingsAPI.PUT("/server", serverSettingsUpdateHandler(deps.Server))
-	settingsAPI.GET("/emby", embyConfigHandler(deps.Emby))
-	settingsAPI.PUT("/emby", embyUpdateHandler(deps.Emby))
-	settingsAPI.POST("/emby/test", embyTestHandler(deps.Emby))
+	settingsAPI.GET("/emby", mediaServerConfigHandler(deps.MediaServers, emby.TypeEmby))
+	settingsAPI.PUT("/emby", mediaServerUpdateHandler(deps.MediaServers, emby.TypeEmby))
+	settingsAPI.POST("/emby/test", mediaServerTestHandler(deps.MediaServers, emby.TypeEmby))
+	settingsAPI.GET("/jellyfin", mediaServerConfigHandler(deps.MediaServers, emby.TypeJellyfin))
+	settingsAPI.PUT("/jellyfin", mediaServerUpdateHandler(deps.MediaServers, emby.TypeJellyfin))
+	settingsAPI.POST("/jellyfin/test", mediaServerTestHandler(deps.MediaServers, emby.TypeJellyfin))
 	settingsAPI.GET("/javdb", javdbConfigHandler(deps.JavDB))
 	settingsAPI.GET("/javdb/status", javdbStatusHandler(deps.JavDB))
 	settingsAPI.PUT("/javdb", javdbUpdateHandler(deps.JavDB))
@@ -146,7 +160,7 @@ func NewRouter(deps Dependencies) *gin.Engine {
 	subtitlesAPI.POST("", subtitleSaveHandler(deps.Subtitles))
 	subtitlesAPI.DELETE("/:subtitleID", subtitleDeleteHandler(deps.Subtitles))
 	subtitlesAPI.GET("/:subtitleID/cues", subtitleCuesHandler(deps.Subtitles))
-	protected.POST("/library/scan", libraryScanHandler(deps.Library, deps.Emby))
+	protected.POST("/library/scan", libraryScanHandler(deps.Library, deps.MediaServers))
 	protected.GET("/library/scrape-failed", libraryScrapeFailedCountHandler(deps.Library))
 	protected.POST("/library/scrape-failed", libraryScrapeFailedHandler(deps.Library))
 	protected.GET("/library/pending", libraryPendingHandler(deps.Library))
@@ -202,7 +216,7 @@ func NewRouter(deps Dependencies) *gin.Engine {
 	protected.GET("/discover/movies/:id", discoverMovieHandler(deps.Catalogue))
 	protected.GET("/discover/movies/:id/magnets", discoverMagnetsHandler(deps.Catalogue))
 	protected.POST("/discover/movies/:id/offline", offlineAddHandler(deps.Offline))
-	protected.GET("/image", imageHandler(deps.Catalogue, deps.Images))
+	protected.GET("/image", imageHandler(deps.Catalogue, deps.Images, deps.ImageSigner))
 
 	panAPI := protected.Group("/pan")
 	panAPI.GET("/accounts", panAccountsHandler(deps.Drive))
@@ -211,12 +225,8 @@ func NewRouter(deps Dependencies) *gin.Engine {
 	panAPI.PUT("/accounts/:accountID/directory", panAccountSelectDirectoryHandler(deps.Drive))
 	panAPI.DELETE("/accounts/:accountID/directory", panAccountClearDirectoryHandler(deps.Drive))
 	panAPI.DELETE("/accounts/:accountID", panAccountDisconnectHandler(deps.Drive))
-	panAPI.POST("/login", panBeginLoginHandler(deps.Drive))
-	panAPI.GET("/login/:id", panLoginStatusHandler(deps.Drive))
-	panAPI.POST("/guangya/login", panBeginGuangyaLoginHandler(deps.Drive))
-	panAPI.GET("/guangya/login/:id", panGuangyaLoginStatusHandler(deps.Drive))
-	panAPI.POST("/pikpak/login", panBeginPikPakLoginHandler(deps.Drive))
-	panAPI.GET("/pikpak/login/:id", panPikPakLoginStatusHandler(deps.Drive))
+	panAPI.POST("/:provider/login", panBeginLoginHandler(deps.Drive))
+	panAPI.GET("/:provider/login/:id", panLoginStatusHandler(deps.Drive))
 
 	if deps.Frontend != nil {
 		installFrontend(router, deps.Frontend)

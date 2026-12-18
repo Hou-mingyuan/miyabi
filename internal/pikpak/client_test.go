@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/ppxb/miyabi/internal/domain"
+	"github.com/ppxb/miyabi/internal/netx"
 	"github.com/ppxb/miyabi/internal/pan"
 )
 
@@ -28,6 +29,50 @@ func newTestClient(t *testing.T, handler http.HandlerFunc) *Client {
 	}))
 	t.Cleanup(server.Close)
 	return NewWithBases(server.URL, server.URL)
+}
+
+func TestClientTransportsUseConfiguredProxy(t *testing.T) {
+	const proxyURL = "http://127.0.0.1:7890"
+	enabled, err := netx.NewProxyManager(netx.ProxyConfig{Enabled: true, URL: proxyURL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := New(enabled)
+	defer client.Close()
+
+	request, err := http.NewRequest(http.MethodGet, "https://api-drive.mypikpak.com/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	api, ok := client.http.Transport.(*netx.ThrottleTransport)
+	if !ok {
+		t.Fatalf("API transport = %T", client.http.Transport)
+	}
+	transports := map[string]http.RoundTripper{"api": api.Base, "media": client.media.Transport}
+	for name, transport := range transports {
+		base, ok := transport.(*http.Transport)
+		if !ok || base.Proxy == nil {
+			t.Fatalf("%s transport does not follow the upstream proxy", name)
+		}
+		got, err := base.Proxy(request)
+		if err != nil || got == nil || got.String() != proxyURL {
+			t.Fatalf("%s proxy = %v, %v; want %s", name, got, err, proxyURL)
+		}
+	}
+
+	disabled, err := netx.NewProxyManager(netx.ProxyConfig{Enabled: false, URL: proxyURL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	direct := New(disabled)
+	defer direct.Close()
+	media, ok := direct.media.Transport.(*http.Transport)
+	if !ok || media.Proxy == nil {
+		t.Fatal("media transport must keep resolving the proxy per request")
+	}
+	if got, err := media.Proxy(request); err != nil || got != nil {
+		t.Fatalf("disabled proxy = %v, %v; want direct", got, err)
+	}
 }
 
 func TestPollDeviceLoginMapsStates(t *testing.T) {
@@ -406,16 +451,61 @@ func TestOfflineTasksMapsPikPakPhases(t *testing.T) {
 		}
 		fmt.Fprint(w, `{"tasks":[`+
 			`{"id":"task-1","phase":"PHASE_TYPE_RUNNING","progress":42,"file_id":"file-1","params":{"url":"magnet:?xt=urn:btih:62CB85B6C39D7038B330EF922FE7BB830394E311"},"reference_resource":{"parent_id":"folder-1"}},`+
-			`{"id":"task-2","phase":"PHASE_TYPE_COMPLETE","progress":100,"file_id":"file-2","params":{"url":"magnet:?xt=urn:btih:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"},"reference_resource":{"parent_id":"folder-2"}}]}`)
+			`{"id":"task-2","phase":"PHASE_TYPE_COMPLETE","progress":100,"file_id":"file-2","params":{"url":"magnet:?xt=urn:btih:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"},"reference_resource":{"parent_id":"folder-2"}},`+
+			`{"id":"task-3","phase":"PHASE_TYPE_PENDING","progress":0,"file_id":"","params":{"url":"magnet:?xt=urn:btih:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"},"reference_resource":{"parent_id":""}}]}`)
 	})
 	page, err := client.OfflineTasks(context.Background(), "token", 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(page.Tasks) != 2 || page.Tasks[0].Hash != "62cb85b6c39d7038b330ef922fe7bb830394e311" ||
+	if len(page.Tasks) != 3 || page.Tasks[0].Hash != "62cb85b6c39d7038b330ef922fe7bb830394e311" ||
 		page.Tasks[0].Status != pan.OfflineStatusRunning || page.Tasks[1].Status != pan.OfflineStatusDone ||
-		page.Tasks[0].DirectoryID != "folder-1" || page.Tasks[1].DirectoryID != "folder-2" {
+		page.Tasks[0].DirectoryID != "folder-1" || page.Tasks[1].DirectoryID != "folder-2" ||
+		page.Tasks[2].DirectoryID != "0" {
 		t.Fatalf("offline page = %+v", page)
+	}
+}
+
+func TestAddOfflineNormalizesRootDirectory(t *testing.T) {
+	type payload struct {
+		ParentID   string `json:"parent_id"`
+		FolderType string `json:"folder_type"`
+	}
+	var payloads []payload
+	client := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/drive/v1/files" || r.Method != http.MethodPost {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			return
+		}
+		var body payload
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatal(err)
+		}
+		payloads = append(payloads, body)
+		fmt.Fprint(w, `{"task":{"id":"task-1"}}`)
+	})
+	cases := []struct {
+		directory, parent, folderType string
+	}{
+		{"", "", "DOWNLOAD"},
+		{"0", "", "DOWNLOAD"},
+		{"root", "", "DOWNLOAD"},
+		{"folder-1", "folder-1", ""},
+	}
+	for _, tc := range cases {
+		if _, err := client.AddOffline(context.Background(), "token",
+			"magnet:?xt=urn:btih:62CB85B6C39D7038B330EF922FE7BB830394E311", tc.directory); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(payloads) != len(cases) {
+		t.Fatalf("payloads = %+v", payloads)
+	}
+	for i, tc := range cases {
+		if payloads[i].ParentID != tc.parent || payloads[i].FolderType != tc.folderType {
+			t.Fatalf("directory %q payload = %+v, want parent=%q folder_type=%q",
+				tc.directory, payloads[i], tc.parent, tc.folderType)
+		}
 	}
 }
 
@@ -674,4 +764,52 @@ func TestListSingleEntryFastPathDoesNotCrawlAllPages(t *testing.T) {
 	if full.Total != 2 || len(full.Files) != 2 || listCalls != 3 {
 		t.Fatalf("full = %+v, calls=%d limits=%v", full, listCalls, limits)
 	}
+}
+
+func TestSpacePreservesQuotaErrors(t *testing.T) {
+	t.Run("primary error with empty fallback", func(t *testing.T) {
+		fallbackCalls := 0
+		client := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/drive/v1/about" && r.URL.RawQuery == "with_quotas=true" {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			fallbackCalls++
+			fmt.Fprint(w, `{}`)
+		})
+		if space, err := client.space(t.Context(), "token"); err == nil || space != (pan.AccountSpace{}) || fallbackCalls != 1 {
+			t.Fatalf("space=%+v fallback=%d err=%v", space, fallbackCalls, err)
+		}
+	})
+
+	t.Run("empty primary with failed fallback", func(t *testing.T) {
+		fallbackCalls := 0
+		client := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/drive/v1/about" && r.URL.RawQuery == "with_quotas=true" {
+				fmt.Fprint(w, `{}`)
+				return
+			}
+			fallbackCalls++
+			w.WriteHeader(http.StatusInternalServerError)
+		})
+		if space, err := client.space(t.Context(), "token"); err == nil || space != (pan.AccountSpace{}) || fallbackCalls != 1 {
+			t.Fatalf("space=%+v fallback=%d err=%v", space, fallbackCalls, err)
+		}
+	})
+
+	t.Run("fallback success", func(t *testing.T) {
+		fallbackCalls := 0
+		client := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/drive/v1/about" && r.URL.RawQuery == "with_quotas=true" {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			fallbackCalls++
+			fmt.Fprint(w, `{"data":{"value":{"quota":{"limit":"2048","usage":"512"}}}}`)
+		})
+		space, err := client.space(t.Context(), "token")
+		if err != nil || space.Total.Bytes != 2048 || space.Used.Bytes != 512 || fallbackCalls != 1 {
+			t.Fatalf("space=%+v fallback=%d err=%v", space, fallbackCalls, err)
+		}
+	})
 }

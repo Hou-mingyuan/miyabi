@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/ppxb/miyabi/internal/domain"
+	"github.com/ppxb/miyabi/internal/netx"
 	"github.com/ppxb/miyabi/internal/pan"
 	"golang.org/x/sync/singleflight"
 )
@@ -143,11 +144,16 @@ func captchaSign(deviceID string) (timestamp, sign string) {
 	return timestamp, "1." + text
 }
 
-func New() *Client { return NewWithBases(userBase, apiBase) }
+// New creates the production PikPak client. Requests follow the upstream proxy
+// configuration because PikPak's endpoints are overseas; without an active proxy
+// the transports connect directly.
+func New(proxy *netx.ProxyManager) *Client { return newClient(userBase, apiBase, proxy) }
 
 // NewWithBases allows tests to point the client at a local server.
-func NewWithBases(userURL, apiURL string) *Client {
-	api, media := pan.NewHTTPClients()
+func NewWithBases(userURL, apiURL string) *Client { return newClient(userURL, apiURL, nil) }
+
+func newClient(userURL, apiURL string, proxy *netx.ProxyManager) *Client {
+	api, media := pan.NewHTTPClients(proxy)
 	return &Client{
 		http:     api,
 		media:    media,
@@ -531,10 +537,15 @@ func (c *Client) space(ctx context.Context, accessToken string) (pan.AccountSpac
 	quota, err := c.readQuota(ctx, accessToken, c.apiBase+"/drive/v1/about?with_quotas=true")
 	if err != nil || quota.empty() {
 		fallback, fallbackErr := c.readQuota(ctx, accessToken, c.apiBase+"/drive/v1/about")
-		if fallbackErr == nil && !fallback.empty() {
+		switch {
+		case fallbackErr == nil && !fallback.empty():
 			quota, err = fallback, nil
-		} else if err != nil {
-			err = fallbackErr
+		case err != nil && fallbackErr != nil:
+			return pan.AccountSpace{}, errors.Join(err, fallbackErr)
+		case err != nil:
+			return pan.AccountSpace{}, err
+		case fallbackErr != nil:
+			return pan.AccountSpace{}, fallbackErr
 		}
 	}
 	if err != nil {
@@ -730,6 +741,15 @@ func normalizeParentID(directoryID string) string {
 		return ""
 	}
 	return directoryID
+}
+
+// offlineDirectoryID maps PikPak's blank My Pack parent to the mount root ID,
+// so root tasks compare equal to a root-mounted library source.
+func offlineDirectoryID(parentID string) string {
+	if parentID == "" || parentID == "root" {
+		return "0"
+	}
+	return parentID
 }
 
 func buildListParams(parentID string, limit int, pageToken string) url.Values {
@@ -932,9 +952,7 @@ func (c *Client) AddOffline(ctx context.Context, accessToken, uri, directoryID s
 	if !ok {
 		return "", domain.E(domain.KindInvalid, "不是有效的磁力链", nil)
 	}
-	if directoryID == "0" {
-		directoryID = ""
-	}
+	directoryID = normalizeParentID(directoryID)
 	body := map[string]any{
 		"kind":        "drive#file",
 		"name":        "",
@@ -1053,7 +1071,7 @@ func (c *Client) offlineTasks(ctx context.Context, accessToken string) ([]pikpak
 			all = append(all, pikpakOfflineTask{
 				ID: item.ID, Hash: hash, Status: offlineStatus(item.Phase),
 				Progress: pan.ClampProgress(item.Progress), FileID: item.FileID,
-				DirectoryID: item.ReferenceResource.ParentID,
+				DirectoryID: offlineDirectoryID(item.ReferenceResource.ParentID),
 			})
 		}
 		if result.NextPageToken == "" {

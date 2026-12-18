@@ -3,17 +3,17 @@ package api
 import (
 	"context"
 	"crypto/subtle"
+	"log/slog"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
 	"github.com/ppxb/miyabi/internal/domain"
+	"github.com/ppxb/miyabi/internal/strm"
 )
 
 // STRMRelay resolves the fixed URLs written into exported .strm files.
 type STRMRelay interface {
-	StreamURL(ctx context.Context, fileID, userAgent string) (string, error)
-	Probe(ctx context.Context, fileID, address string, headers http.Header) (*http.Response, error)
-	MPVTargets(ctx context.Context, fileID, provider string, local bool, base, token, userAgent string) (videoURL, relayURL string)
+	Resolve(ctx context.Context, fileID, userAgent string) (strm.Stream, error)
 }
 
 func strmAuthMiddleware(token string, gate AccessGate) gin.HandlerFunc {
@@ -38,13 +38,14 @@ func strmStreamHandler(relay STRMRelay) gin.HandlerFunc {
 		if !ok {
 			return
 		}
-		streamURL, err := relay.StreamURL(c.Request.Context(), uri.FileID, c.Request.UserAgent())
+		stream, err := relay.Resolve(c.Request.Context(), uri.FileID, c.Request.UserAgent())
 		if err != nil {
 			c.Error(err)
 			return
 		}
 		if c.Request.Method == http.MethodHead {
-			if response, err := relay.Probe(c.Request.Context(), uri.FileID, streamURL, c.Request.Header); err == nil {
+			response, probeErr := stream.Probe(c.Request.Context(), c.Request.Header)
+			if probeErr == nil {
 				defer response.Body.Close()
 				for _, name := range []string{"Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "ETag", "Last-Modified"} {
 					if value := response.Header.Get(name); value != "" {
@@ -57,8 +58,10 @@ func strmStreamHandler(relay STRMRelay) gin.HandlerFunc {
 				c.Status(response.StatusCode)
 				return
 			}
+			slog.WarnContext(c.Request.Context(), "probe upstream stream failed",
+				"file_id", uri.FileID, "error", probeErr)
 		}
-		c.Redirect(http.StatusFound, streamURL)
+		c.Redirect(http.StatusFound, stream.URL())
 	}
 }
 

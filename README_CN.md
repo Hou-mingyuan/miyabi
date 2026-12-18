@@ -2,9 +2,12 @@
 
 一站式 Jav 管理平台。
 
-Miyabi 支持直接对接 115、光鸭、PikPak 和本地影片进行刮削、订阅，也可作为底层服务为 Emby 提供支持。
+Miyabi 支持直接对接 115、光鸭、PikPak 和本地影片进行刮削、订阅，也可作为底层服务为 Emby / Jellyfin 提供支持。
 
 [Telegram Channel](https://t.me/miyabi_cn) | [English](README.md)
+
+> [!IMPORTANT]
+> 强烈建议您使用 AI 部署本项目，国内可使用 [https://docker.1ms.run](https://docker.1ms.run) 进行镜像加速。
 
 ## 项目预览
 
@@ -62,12 +65,12 @@ docker compose pull && docker compose up -d
 | `MIYABI_LOG_LEVEL`       | 日志级别，可选 `debug`、`info`、`warn`、`error`        | `info`                                  |
 | `MIYABI_LISTEN`          | HTTP 监听地址                                          | `:8080`                                 |
 | `MIYABI_DATA_DIR`        | SQLite 与图片缓存目录                                  | 容器内为 `/app/data`，二进制为 `./data` |
-| `MIYABI_EMBY_DIR`        | STRM 与媒体导出目录                                    | `$MIYABI_DATA_DIR/emby`                 |
+| `MIYABI_EMBY_DIR`        | STRM 与媒体导出目录（Emby / Jellyfin 共用）            | `$MIYABI_DATA_DIR/emby`                 |
 
 部署在 nginx 等反向代理后面时，需将反向代理连接 Miyabi 时使用的 IP 填入 `MIYABI_TRUSTED_PROXIES`，以便正确识别客户端 IP。
 
 > [!NOTE]
-> Emby 相关配置（STRM/元数据输出目录、服务器地址、API Key、媒体库路径等）及「Miyabi 对外服务地址」均在服务启动后通过 Web 界面「设置」→「输出目标」配置；对外服务地址留空时默认根据监听端口和局域网 IP 自动推导。默认输出目录为 `/app/data/emby`（宿主机 `/path/to/data/emby`），可挂载至 Emby 容器作为媒体库。
+> Emby 与 Jellyfin 相关配置（STRM/元数据输出目录、服务器地址、API Key、媒体库路径等）及「Miyabi 对外服务地址」均在服务启动后通过 Web 界面「设置」→「输出目标」配置；对外服务地址留空时默认根据监听端口和局域网 IP 自动推导。默认输出目录为 `/app/data/emby`（宿主机 `/path/to/data/emby`），可同时挂载至 Emby 与 Jellyfin 容器作为媒体库。
 
 ## 常见问题
 
@@ -80,6 +83,14 @@ docker compose pull && docker compose up -d
    磁力格式无效时不会创建任务。网盘明确拒绝且没有待确认的提交时，任务会显示失败，可立即取消。遇到临时故障，Miyabi 对同一条磁力最多再试 5 次，默认间隔为 1、2、4、8、16 分钟。网盘限流时可能需要等得更久，重启不会重置次数。
 
    如果提交超时，网盘可能已经接收了任务。Miyabi 会先核对网盘列表。若自动重试已停止但结果仍未确认，请先在网盘客户端核对任务，再点击「取消」。若网盘列表中始终找不到该任务，从首次点击「取消」起等满 10 分钟后，再次点击即可强制结束本地记录。
+
+3. **播放光鸭影片失败，或 SenPlayer 提示「获取播放流失败」？**
+
+   光鸭不支持转码（`/api/play/qualities` 返回 502 属正常），且会按来源 IP 对取链和下载限速：服务器场景需为取链配置代理并让 Emby / Jellyfin 等拉流流量走代理，或通过 302 反代（如 fntv-proxy）让客户端直接下载直链。
+
+4. **演员图集不显示，或日志出现 `resolved to private/loopback IP 198.18.0.x`？**
+
+   服务器上的 Clash / mihomo 开启 TUN 且 DNS 为 `fake-ip` 模式时，来源站域名（如 `av-league.com`、`minnano-av.com` 等）会被解析到 `198.18.0.0/15` 的 Fake-IP。Miyabi 的 SSRF 防护会拒绝访问私有/回环地址，导致演员图集接口返回 500，头像、刮削和演员资料补全也可能失败。将 mihomo 的 `dns.enhanced-mode` 改为 `redir-host`（或在 `fake-ip-filter` 中排除相关域名），使域名解析为真实公网 IP，重载 mihomo 后刷新页面即可。
 
 ## NSFW 警告
 

@@ -2,8 +2,11 @@ package drive
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/ppxb/miyabi/internal/domain"
@@ -71,11 +74,20 @@ func (d *Drive) saveAccountTokens(ctx context.Context, accountID string, tokens 
 	if accountID == "" {
 		return nil
 	}
+	return d.withAccountCommit(ctx, accountID, func() error {
+		return d.saveAccountTokensLocked(ctx, accountID, tokens, providers...)
+	})
+}
+
+func (d *Drive) saveAccountTokensLocked(ctx context.Context, accountID string, tokens pan.Tokens, providers ...string) error {
+	if accountID == "" {
+		return nil
+	}
 	provider := Provider115
 	if len(providers) > 0 && providers[0] != "" {
 		provider = providers[0]
 	}
-	return d.database.PanAccount.Create().
+	if err := d.database.PanAccount.Create().
 		SetAccountID(accountID).
 		SetProvider(provider).
 		SetAccessToken(tokens.AccessToken).
@@ -88,7 +100,11 @@ func (d *Drive) saveAccountTokens(ctx context.Context, accountID string, tokens 
 			u.UpdateExpiresAt()
 			u.UpdateUpdatedAt()
 		}).
-		Exec(ctx)
+		Exec(ctx); err != nil {
+		return err
+	}
+	d.invalidateAccountStatus(accountID)
+	return nil
 }
 
 // updateAccountTokens stores refreshed tokens of an existing account. It never
@@ -96,16 +112,18 @@ func (d *Drive) saveAccountTokens(ctx context.Context, accountID string, tokens 
 // current, so a refresh that finishes after a re-login or disconnect reports
 // ErrUnauthorized instead of overwriting the newer credentials.
 func (d *Drive) updateAccountTokens(ctx context.Context, accountID, refreshToken string, tokens pan.Tokens) error {
-	updated, err := d.database.PanAccount.Update().
-		Where(panaccount.AccountID(accountID), panaccount.RefreshTokenEQ(refreshToken)).
-		SetAccessToken(tokens.AccessToken).
-		SetRefreshToken(tokens.RefreshToken).
-		SetExpiresAt(tokens.ExpiresAt).
-		Save(ctx)
-	if err == nil && updated == 0 {
-		return pan.ErrUnauthorized
-	}
-	return err
+	return d.withAccountCommit(ctx, accountID, func() error {
+		updated, err := d.database.PanAccount.Update().
+			Where(panaccount.AccountID(accountID), panaccount.RefreshTokenEQ(refreshToken)).
+			SetAccessToken(tokens.AccessToken).
+			SetRefreshToken(tokens.RefreshToken).
+			SetExpiresAt(tokens.ExpiresAt).
+			Save(ctx)
+		if err == nil && updated == 0 {
+			return pan.ErrUnauthorized
+		}
+		return err
+	})
 }
 
 // markAccountInvalid clears the stored credentials of an account whose token
@@ -113,23 +131,25 @@ func (d *Drive) updateAccountTokens(ctx context.Context, accountID, refreshToken
 // data stay in place so the user can sign in again; only an explicit disconnect
 // removes them.
 func (d *Drive) markAccountInvalid(ctx context.Context, accountID, refreshToken string) error {
-	updated, err := d.database.PanAccount.Update().
-		Where(panaccount.AccountID(accountID), panaccount.RefreshTokenEQ(refreshToken)).
-		SetAccessToken("").
-		SetRefreshToken("").
-		ClearExpiresAt().
-		Save(ctx)
-	if err != nil {
-		return err
-	}
-	if updated == 0 {
-		// The credentials changed while the refresh was in flight: the user
-		// signed in again or removed the account. Keep the newer state.
+	return d.withAccountCommit(ctx, accountID, func() error {
+		updated, err := d.database.PanAccount.Update().
+			Where(panaccount.AccountID(accountID), panaccount.RefreshTokenEQ(refreshToken)).
+			SetAccessToken("").
+			SetRefreshToken("").
+			ClearExpiresAt().
+			Save(ctx)
+		if err != nil {
+			return err
+		}
+		if updated == 0 {
+			// The credentials changed while the refresh was in flight: the user
+			// signed in again or removed the account. Keep the newer state.
+			return nil
+		}
+		d.invalidateAccountStatus(accountID)
+		d.bumpAccountCredential(accountID)
 		return nil
-	}
-	d.invalidateAccountStatus(accountID)
-	d.bumpAccountCredential(accountID)
-	return nil
+	})
 }
 
 func (d *Drive) accountCredVersion(accountID string) uint64 {
@@ -180,67 +200,71 @@ func (d *Drive) saveAccountMount(ctx context.Context, accountID string, mount mo
 	if accountID == "" {
 		return nil
 	}
-	updated, err := d.database.PanAccount.Update().
-		Where(panaccount.AccountID(accountID)).
-		SetDirectoryID(mount.ID).
-		SetDirectoryName(mount.Name).
-		SetDirectoryPath(mount.Path).
-		Save(ctx)
-	d.invalidateAccountStatus(accountID)
-	if err == nil && updated == 0 {
-		return pan.ErrUnauthorized
-	}
-	if err != nil {
-		return err
-	}
-	// Bump after the write completes so a session created while the mount was
-	// changing cannot pair the new version with the old directory snapshot.
-	d.bumpAccountAuthorization(accountID)
-	d.bumpMountsVersion()
-	return nil
+	return d.withAccountCommit(ctx, accountID, func() error {
+		updated, err := d.database.PanAccount.Update().
+			Where(panaccount.AccountID(accountID)).
+			SetDirectoryID(mount.ID).
+			SetDirectoryName(mount.Name).
+			SetDirectoryPath(mount.Path).
+			Save(ctx)
+		d.invalidateAccountStatus(accountID)
+		if err == nil && updated == 0 {
+			return pan.ErrUnauthorized
+		}
+		if err != nil {
+			return err
+		}
+		// Bump after the write completes so a session created while the mount was
+		// changing cannot pair the new version with the old directory snapshot.
+		d.bumpAccountAuthorization(accountID)
+		d.bumpMountsVersion()
+		return nil
+	})
 }
 
 func (d *Drive) removeAccount(ctx context.Context, accountID string) error {
 	if accountID == "" {
 		return nil
 	}
-	tx, err := d.database.Tx(ctx)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-	codes, err := removeAccountLibraryData(ctx, tx, accountID)
-	if err != nil {
-		return err
-	}
-	removed, err := tx.PanAccount.Delete().Where(panaccount.AccountID(accountID)).Exec(ctx)
-	if err != nil {
-		return err
-	}
-	if err := tx.Commit(); err != nil {
-		return err
-	}
-	d.invalidateAccountStatus(accountID)
-	if d.exportDir != nil {
-		if dir := d.exportDir(); dir != "" {
-			for _, code := range codes {
-				recreated, err := d.database.Movie.Query().Where(movie.CodeEQ(code)).Exist(ctx)
-				if err != nil || recreated {
-					continue
-				}
-				if _, err := export.RemoveMovieExport(dir, code); err != nil {
-					slog.WarnContext(ctx, "remove account export failed", "account", accountID, "code", code, "error", err)
+	return d.withAccountCommit(ctx, accountID, func() error {
+		tx, err := d.database.Tx(ctx)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback() }()
+		removedMovies, err := removeAccountLibraryData(ctx, tx, accountID)
+		if err != nil {
+			return err
+		}
+		removed, err := tx.PanAccount.Delete().Where(panaccount.AccountID(accountID)).Exec(ctx)
+		if err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		d.invalidateAccountStatus(accountID)
+		if d.exportDir != nil {
+			if dir := d.exportDir(); dir != "" {
+				for _, removedMovie := range removedMovies {
+					recreated, err := d.database.Movie.Query().Where(movie.CodeEQ(removedMovie.code)).Exist(ctx)
+					if err != nil || recreated {
+						continue
+					}
+					if _, err := export.RemoveMovieExport(dir, removedMovie.code, removedMovie.subtitles...); err != nil {
+						slog.WarnContext(ctx, "remove account export failed", "account", accountID, "code", removedMovie.code, "error", err)
+					}
 				}
 			}
 		}
-	}
-	if removed == 0 {
+		if removed == 0 {
+			return nil
+		}
+		d.bumpAccountCredential(accountID)
+		d.bumpAccountAuthorization(accountID)
+		d.bumpMountsVersion()
 		return nil
-	}
-	d.bumpAccountCredential(accountID)
-	d.bumpAccountAuthorization(accountID)
-	d.bumpMountsVersion()
-	return nil
+	})
 }
 
 // Mount returns the stored library source of an account when it has one. A
@@ -307,59 +331,50 @@ func (d *Drive) Mounts(ctx context.Context) ([]domain.LibrarySource, error) {
 	return result, nil
 }
 
-// Accounts lists every stored account and its mounted directory.
+// Accounts lists every stored account and its mounted directory. Accounts load
+// concurrently through AccountStatusFor so duplicate requests share one
+// upstream call and transient failures are returned instead of reported as
+// disconnected accounts.
 func (d *Drive) Accounts(ctx context.Context) ([]AccountStatus, error) {
-	// Capture before reading rows, like AccountStatusFor: a mount or account
-	// change during the fetch must keep the stale row snapshot out of the cache.
-	generation := d.accountStatusCacheGeneration()
 	rows, err := d.listAccounts(ctx)
 	if err != nil {
 		return nil, err
 	}
-	result := make([]AccountStatus, 0, len(rows))
-	for _, row := range rows {
-		id := row.AccountID
-		if status, fresh, cached := d.accountStatusSnapshot(id); cached {
-			result = append(result, status)
-			if !fresh {
-				d.refreshAccountStatus(id)
+	result := make([]AccountStatus, len(rows))
+	errs := make([]error, len(rows))
+	var wg sync.WaitGroup
+	for i, row := range rows {
+		wg.Go(func() {
+			id := row.AccountID
+			record := recordOf(row)
+			if record.Tokens.AccessToken == "" {
+				// A rejected refresh clears the credentials but keeps the account so
+				// the user can sign in again; do not call upstream with an empty token.
+				result[i] = AccountStatus{AccountID: id, Provider: record.Provider, Connected: false}
+				return
 			}
-			continue
-		}
-		record := recordOf(row)
-		if record.Tokens.AccessToken == "" {
-			// A rejected refresh clears the credentials but keeps the account so
-			// the user can sign in again; do not call upstream with an empty token.
-			result = append(result, AccountStatus{AccountID: id, Provider: record.Provider, Connected: false})
-			continue
-		}
-		if tokensNeedRefresh(record.Tokens) {
-			if err := d.refreshAccountTokens(ctx, id); err != nil {
-				slog.Warn("refresh pan account tokens", "account", id, "provider", record.Provider, "error", err)
-				result = append(result, AccountStatus{AccountID: id, Provider: record.Provider, Connected: false})
-				continue
+			if status, fresh, cached := d.accountStatusSnapshot(id); cached {
+				result[i] = status
+				if !fresh {
+					d.refreshAccountStatus(id)
+				}
+				return
 			}
-			if record.Tokens, err = d.accountToken(ctx, id); err != nil {
-				return nil, err
+			status, err := d.AccountStatusFor(ctx, id)
+			if err == nil {
+				result[i] = status
+				return
 			}
-		}
-		client, ok := d.providerClient(record.Provider)
-		if !ok {
-			result = append(result, AccountStatus{AccountID: id, Provider: record.Provider, Connected: false})
-			continue
-		}
-		account, err := client.Account(ctx, record.Tokens.AccessToken)
-		if err != nil {
-			result = append(result, AccountStatus{AccountID: id, Provider: record.Provider, Connected: false})
-			continue
-		}
-		status := AccountStatus{AccountID: id, Provider: record.Provider, Connected: true, Account: &account}
-		if record.Directory.ID != "" && record.Directory.AccountID == account.ID {
-			directory := record.Directory.LibraryDirectory
-			status.Directory = &directory
-		}
-		d.storeAccountStatus(id, status, generation)
-		result = append(result, status)
+			if errors.Is(err, pan.ErrUnauthorized) {
+				result[i] = AccountStatus{AccountID: id, Provider: record.Provider, Connected: false}
+				return
+			}
+			errs[i] = fmt.Errorf("load account %s: %w", id, err)
+		})
+	}
+	wg.Wait()
+	if err := errors.Join(errs...); err != nil {
+		return nil, err
 	}
 	return result, nil
 }
@@ -373,31 +388,36 @@ func tokensNeedRefresh(tokens pan.Tokens) bool {
 
 // StartAccountRefresh periodically refreshes expiring tokens of stored accounts.
 func (d *Drive) StartAccountRefresh(ctx context.Context) {
-	d.mu.Lock()
-	stop := d.refreshStop
-	d.mu.Unlock()
-	if stop == nil {
-		return
-	}
-	done, ok := d.StartWork()
-	if !ok {
-		return
-	}
-	go func() {
-		defer done()
-		ticker := time.NewTicker(accountRefreshTick)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-stop:
-				return
-			case <-ticker.C:
-				d.refreshExpiringAccounts(ctx)
-			}
+	d.refreshOnce.Do(func() {
+		d.mu.Lock()
+		stop := d.refreshStop
+		d.mu.Unlock()
+		if stop == nil {
+			return
 		}
-	}()
+		done, ok := d.StartWork()
+		if !ok {
+			return
+		}
+		go func() {
+			defer done()
+			ticker := time.NewTicker(accountRefreshTick)
+			defer ticker.Stop()
+			for {
+				if ctx.Err() != nil {
+					return
+				}
+				d.refreshExpiringAccounts(ctx)
+				select {
+				case <-ctx.Done():
+					return
+				case <-stop:
+					return
+				case <-ticker.C:
+				}
+			}
+		}()
+	})
 }
 
 func (d *Drive) refreshExpiringAccounts(ctx context.Context) {

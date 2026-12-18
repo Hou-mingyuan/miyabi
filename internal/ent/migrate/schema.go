@@ -186,7 +186,8 @@ var (
 		{Name: "id", Type: field.TypeInt, Increment: true},
 		{Name: "created_at", Type: field.TypeTime},
 		{Name: "updated_at", Type: field.TypeTime},
-		{Name: "path", Type: field.TypeString, Unique: true},
+		{Name: "target", Type: field.TypeString, Default: "emby"},
+		{Name: "path", Type: field.TypeString},
 		{Name: "revision", Type: field.TypeInt, Default: 1},
 		{Name: "attempts", Type: field.TypeInt, Default: 0},
 		{Name: "next_attempt_at", Type: field.TypeTime},
@@ -199,9 +200,14 @@ var (
 		PrimaryKey: []*schema.Column{EmbyNotificationsColumns[0]},
 		Indexes: []*schema.Index{
 			{
+				Name:    "embynotification_target_path",
+				Unique:  true,
+				Columns: []*schema.Column{EmbyNotificationsColumns[3], EmbyNotificationsColumns[4]},
+			},
+			{
 				Name:    "embynotification_next_attempt_at",
 				Unique:  false,
-				Columns: []*schema.Column{EmbyNotificationsColumns[6]},
+				Columns: []*schema.Column{EmbyNotificationsColumns[7]},
 			},
 		},
 	}
@@ -499,6 +505,7 @@ var (
 		{Name: "backfill_done", Type: field.TypeBool, Default: false},
 		{Name: "javdb_backfill_page", Type: field.TypeInt, Default: 0},
 		{Name: "javdb_backfill_done", Type: field.TypeBool, Default: false},
+		{Name: "backfill_retry_at", Type: field.TypeTime, Nullable: true},
 		{Name: "javdb_resolved", Type: field.TypeBool, Default: false},
 		{Name: "error", Type: field.TypeString, Nullable: true},
 		{Name: "auto_download_state", Type: field.TypeEnum, Enums: []string{"none", "pending", "submitted", "skipped", "failed"}, Default: "none"},
@@ -541,7 +548,7 @@ var (
 			{
 				Name:    "subscription_auto_download_state_auto_download_next_at",
 				Unique:  false,
-				Columns: []*schema.Column{SubscriptionsColumns[25], SubscriptionsColumns[27]},
+				Columns: []*schema.Column{SubscriptionsColumns[26], SubscriptionsColumns[28]},
 			},
 		},
 	}

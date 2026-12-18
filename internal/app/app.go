@@ -20,6 +20,7 @@ import (
 	"github.com/ppxb/miyabi/internal/domain"
 	"github.com/ppxb/miyabi/internal/drive"
 	"github.com/ppxb/miyabi/internal/emby"
+	"github.com/ppxb/miyabi/internal/ent"
 	"github.com/ppxb/miyabi/internal/export"
 	"github.com/ppxb/miyabi/internal/freejavbt"
 	"github.com/ppxb/miyabi/internal/gfriends"
@@ -74,7 +75,7 @@ type App struct {
 	play        *playback.Service
 	catalogue   *catalogue.Service
 	metadata    *metadata.Service
-	embySvc     *emby.Service
+	servers     *emby.Targets
 	library     *library.Service
 	export      *export.Manager
 	actorsSvc   *actors.Service
@@ -85,6 +86,12 @@ type App struct {
 // cfg must be initialized by config.Load or supplied with explicit configuration.
 // ctx covers startup work such as database migrations, so cancelling it aborts
 // a slow startup instead of blocking process exit.
+func newTaskService(database *ent.Client, registry *tasks.Registry) *tasks.Service {
+	service := tasks.NewService(database, registry)
+	service.SetErrorFormatter(domain.PublicMessage)
+	return service
+}
+
 func New(ctx context.Context, cfg *config.Config, logger *slog.Logger) (_ *App, err error) {
 	var cleanup []func()
 	defer func() {
@@ -107,8 +114,8 @@ func New(ctx context.Context, cfg *config.Config, logger *slog.Logger) (_ *App, 
 	}
 
 	taskRegistry := tasks.NewRegistry()
-	taskSvc := tasks.NewService(store.Client, taskRegistry)
-	driveSvc, err := drive.New(ctx, store.Client)
+	taskSvc := newTaskService(store.Client, taskRegistry)
+	driveSvc, err := drive.New(ctx, store.Client, networkSvc.ProxyManager())
 	if err != nil {
 		return nil, fmt.Errorf("initialize drive service: %w", err)
 	}
@@ -118,6 +125,10 @@ func New(ctx context.Context, cfg *config.Config, logger *slog.Logger) (_ *App, 
 	images, err := mediaimage.NewCache(cfg.DataDir)
 	if err != nil {
 		return nil, fmt.Errorf("initialize images cache: %w", err)
+	}
+	imageSigner, err := api.LoadImageSigner(cfg.DataDir)
+	if err != nil {
+		return nil, fmt.Errorf("initialize image signer: %w", err)
 	}
 
 	exportMgr := export.NewManager(export.Config{
@@ -138,22 +149,34 @@ func New(ctx context.Context, cfg *config.Config, logger *slog.Logger) (_ *App, 
 	sourceSvc.SetSyncScheduler(libSvc)
 	// Watch history follows the same visible library sources as the browse lists.
 	playSvc.SetFileScope(libSvc.FileScope)
+	var pendingMagnets []func()
+	defer func() {
+		if err != nil {
+			for i := len(pendingMagnets) - 1; i >= 0; i-- {
+				pendingMagnets[i]()
+			}
+		}
+	}()
 	javbusClient, err := javbus.New(javbus.Options{Proxy: networkSvc.ProxyManager()})
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("initialize JavBus source: %w", err)
 	}
+	pendingMagnets = append(pendingMagnets, javbusClient.Close)
 	sukebeiClient, err := sukebei.New(sukebei.Options{Proxy: networkSvc.ProxyManager()})
 	if err != nil {
 		return nil, fmt.Errorf("initialize Sukebei magnet source: %w", err)
 	}
+	pendingMagnets = append(pendingMagnets, sukebeiClient.Close)
 	freejavbtClient, err := freejavbt.New(freejavbt.Options{Proxy: networkSvc.ProxyManager()})
 	if err != nil {
 		return nil, fmt.Errorf("initialize freejavbt source: %w", err)
 	}
+	pendingMagnets = append(pendingMagnets, freejavbtClient.Close)
 	projectjavClient, err := projectjav.New(projectjav.Options{Proxy: networkSvc.ProxyManager()})
 	if err != nil {
 		return nil, fmt.Errorf("initialize ProjectJav magnet source: %w", err)
 	}
+	pendingMagnets = append(pendingMagnets, projectjavClient.Close)
 	// catalogue owns the magnet clients and metadata owns its providers: each
 	// service's Close releases what it was given, so they are not registered
 	// separately here. freejavbt is shared by both; its Close is idempotent.
@@ -161,6 +184,7 @@ func New(ctx context.Context, cfg *config.Config, logger *slog.Logger) (_ *App, 
 	if err != nil {
 		return nil, fmt.Errorf("initialize catalogue service: %w", err)
 	}
+	pendingMagnets = nil // ownership transferred to catalogueSvc
 	cleanup = append(cleanup, catalogueSvc.Close)
 	proxy := networkSvc.ProxyManager()
 	// FANZA also lists followed actresses' works; metadata closes it.
@@ -211,7 +235,7 @@ func New(ctx context.Context, cfg *config.Config, logger *slog.Logger) (_ *App, 
 		store.Client,
 		gfriendsClient,
 		cfg.DataDir,
-		netx.NewSafeDownloadClient(networkSvc.ProxyManager(), 30*time.Second),
+		netx.NewStd(networkSvc.ProxyManager(), 30*time.Second, netx.Config{Source: "actors", MaxBody: 10 << 20}),
 		actors.NewAVLeague(networkSvc.ProxyManager()),
 		actors.NewMinNano(networkSvc.ProxyManager()),
 	)
@@ -222,27 +246,36 @@ func New(ctx context.Context, cfg *config.Config, logger *slog.Logger) (_ *App, 
 	if err := monitorSvc.MigrateWorkKeys(ctx); err != nil {
 		return nil, fmt.Errorf("migrate subscription work keys: %w", err)
 	}
-	embySvc, err := emby.NewService(ctx, store.Client, emby.Config{
-		LocalDir: cfg.EmbyDir,
-	}, emby.Dependencies{
+	embyDeps := emby.Dependencies{
 		GFriends:          gfriendsClient,
 		Media:             metadataSvc,
 		Avatars:           actorsSvc,
 		ExportManager:     exportMgr,
 		ScheduleLocalScan: libSvc.ScheduleLocalScan,
 		DefaultPublicURL:  cfg.PublicURL,
-	})
+	}
+	embySvc, err := emby.NewService(ctx, store.Client, emby.Config{
+		LocalDir: cfg.EmbyDir,
+	}, embyDeps)
 	if err != nil {
 		return nil, fmt.Errorf("initialize emby service: %w", err)
 	}
 	cleanup = append(cleanup, embySvc.Close)
-	// This is the only cycle: library -> Emby -> catalogue -> library.
+	jellyfinSvc, err := emby.NewServerService(ctx, emby.TypeJellyfin, store.Client, emby.Config{
+		LocalDir: exportMgr.Config().EmbyDir,
+	}, embyDeps)
+	if err != nil {
+		return nil, fmt.Errorf("initialize jellyfin service: %w", err)
+	}
+	cleanup = append(cleanup, jellyfinSvc.Close)
+	servers := emby.NewTargets(embySvc, jellyfinSvc)
+	// This is the only cycle: library -> media servers -> catalogue -> library.
 	// Bind it before starting task pools or accepting requests.
-	libSvc.SetMediaNotifier(embySvc)
+	libSvc.SetMediaNotifier(servers)
 	subtitleSvc := subtitle.NewService(store.Client, subtitle.NewFinder(networkSvc.ProxyManager()),
-		filepath.Join(cfg.DataDir, "subtitles"), func() string { return exportMgr.Config().EmbyDir }, embySvc)
+		filepath.Join(cfg.DataDir, "subtitles"), func() string { return exportMgr.Config().EmbyDir }, servers)
 	scrapeSvc := scrape.New(store.Client, driveSvc, metadataSvc, images, taskSvc, scrape.Dependencies{
-		ExportManager: exportMgr, MediaNotifier: embySvc, Subtitles: subtitleSvc, Merger: actorsSvc,
+		ExportManager: exportMgr, MediaNotifier: servers, Subtitles: subtitleSvc, Merger: actorsSvc,
 	})
 	maintenanceSvc, err := maintenance.New(cfg.DataDir, store.Client, images, scrapeSvc)
 	if err != nil {
@@ -269,11 +302,12 @@ func New(ctx context.Context, cfg *config.Config, logger *slog.Logger) (_ *App, 
 		Tasks:          &taskViews{Service: taskSvc, database: store.Client, library: libSvc},
 		Artwork:        scrapeSvc,
 		Images:         images,
+		ImageSigner:    imageSigner,
 		Maintenance:    maintenanceSvc,
 		Logs:           maintenanceSvc,
 		Network:        networkSvc,
-		Emby:           embySvc,
-		Server:         embySvc,
+		MediaServers:   servers,
+		Server:         servers,
 		JavDB:          catalogueSvc,
 		Sources:        sourceSvc,
 		Actors:         actorsSvc,
@@ -302,7 +336,7 @@ func New(ctx context.Context, cfg *config.Config, logger *slog.Logger) (_ *App, 
 		play:        playSvc,
 		catalogue:   catalogueSvc,
 		metadata:    metadataSvc,
-		embySvc:     embySvc,
+		servers:     servers,
 		library:     libSvc,
 		export:      exportMgr,
 		actorsSvc:   actorsSvc,
@@ -323,7 +357,7 @@ func (a *App) start(ctx context.Context) {
 		a.logger.ErrorContext(ctx, "failed to queue startup source sync", "error", err)
 	}
 	if exportCfg := a.export.Config(); exportCfg.PublicURL != "" && exportCfg.EmbyDir != "" {
-		a.embySvc.StartStartupSTRMRewrite()
+		a.servers.StartStartupSTRMRewrite()
 	}
 }
 
@@ -466,7 +500,7 @@ func (a *App) Run(ctx context.Context) error {
 // Close releases resources held by the application.
 func (a *App) Close() error {
 	a.offline.Close()
-	a.embySvc.Close()
+	a.servers.Close()
 	a.metadata.Close()
 	a.catalogue.Close()
 	a.play.Close()

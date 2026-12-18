@@ -380,6 +380,8 @@ func TestSwitchWithoutOutputLocation(t *testing.T) {
 		task pan.OfflineTask
 	}{
 		{"stalled at zero", pan.OfflineTask{Status: pan.OfflineStatusRunning}},
+		{"queued at zero", pan.OfflineTask{Status: pan.OfflineStatusWaiting}},
+		{"queued with unknown progress", pan.OfflineTask{Status: pan.OfflineStatusWaiting, ProgressUnknown: true}},
 		{"failed after partial progress", pan.OfflineTask{Status: pan.OfflineStatusFailed, Progress: 21, RawProgress: 21.05}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -483,6 +485,50 @@ func TestAutoSwitchRetriesAfterFailedRemoval(t *testing.T) {
 			current := r.s.database.OfflineDownload.GetX(t.Context(), record.ID)
 			if currentHash(current) != tc.wantHash || current.Recovery.Action != "" || current.Recovery.RemovalStarted {
 				t.Fatalf("unexpected retry result: %+v", current.Recovery)
+			}
+		})
+	}
+}
+
+func TestDirectoryMatchesTreatsMissingRemoteDirectoryAsUnknown(t *testing.T) {
+	if !directoryMatches("", "0") || !directoryMatches("0", "0") ||
+		!directoryMatches("folder-1", "folder-1") || directoryMatches("other", "0") {
+		t.Fatal("directory ownership comparison lost the unknown-directory rule")
+	}
+}
+
+func TestDuplicateActiveTaskDirectoryValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		directory string
+		rejected  bool
+	}{
+		{"unknown directory", "", false},
+		{"other directory", "other", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRecoveryRig(t)
+			sess, err := r.s.drive.OpenSource(t.Context(), firstMountedSource(t, r.s.drive))
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.remote[offlineHashA] = pan.OfflineTask{
+				Hash: offlineHashA, Status: pan.OfflineStatusRunning, Progress: 10,
+				DirectoryID: tc.directory,
+			}
+			r.client.addOffline = func(context.Context, string, string, string) (string, error) {
+				return "", pan.ErrOfflineExists
+			}
+			got, err := r.s.submit(t.Context(), sess, offlineHashA, &remoteTaskCache{})
+			if tc.rejected {
+				if !permanentSubmissionRejection(err) {
+					t.Fatalf("mismatched directory error = %v", err)
+				}
+				return
+			}
+			if err != nil || got.Status != pan.OfflineStatusRunning || len(r.events) != 0 {
+				t.Fatalf("unknown directory task was not reused: task=%+v err=%v events=%v",
+					got, err, r.events)
 			}
 		})
 	}

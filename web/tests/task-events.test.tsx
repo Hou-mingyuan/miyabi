@@ -15,7 +15,6 @@ import * as clientAPI from '@/api/client'
 import { libraryKeys, useStartLibraryScan, useRescrapeLibraryMovie } from '@/api/library'
 import { movieStateKeys } from '@/api/movie-states'
 import { offlineKeys, useAddOffline, useOfflineControl, type OfflineActivity } from '@/api/offline'
-import { panKeys } from '@/api/pan'
 import { subscriptionKeys } from '@/api/subscriptions'
 import { taskKeys, type Task, type ScanTask } from '@/api/tasks'
 import { TaskEventsProvider, useTaskConnection } from '@/features/tasks/task-events'
@@ -181,6 +180,30 @@ test('an invalid first SSE snapshot falls back to HTTP instead of hanging', asyn
   expect(f.taskReads()).toBe(1)
   expect(f.events.readyState).toBe(EventSourceStub.CLOSED)
 })
+
+for (const [name, payload] of [
+  ['malformed JSON', '{invalid'],
+  ['non-object JSON', 'null'],
+  ['invalid revisions shape', '{"library":"x","offline":0,"monitor":0}']
+] as const) {
+  test(`a ${name} revisions event reconnects instead of throwing`, async () => {
+    const f = fixture()
+    await f.events.send('tasks', [running])
+    await vi.advanceTimersByTimeAsync(0)
+    const changes = f.events.listeners.get('changes')!
+    let thrown: unknown
+    try {
+      changes({ data: payload } as MessageEvent<string>)
+    } catch (error) {
+      thrown = error
+    }
+    expect(thrown).toBeUndefined()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(f.events.readyState).toBe(EventSourceStub.CLOSED)
+    expect(f.fetch.mock.calls.some(([path]) => path === '/api/auth/config')).toBe(true)
+    expect(f.taskReads()).toBe(1)
+  })
+}
 
 test('a missing EventSource falls back to the HTTP task query', async () => {
   vi.stubGlobal('EventSource', undefined)
@@ -611,7 +634,7 @@ for (const code of ['UNAUTHORIZED', 'PAN_UNAUTHORIZED', undefined]) {
     const f = probeFixture()
     f.headers.resolve(Response.json({ code }, { status: 401 }))
     await vi.advanceTimersByTimeAsync(0)
-    const expired = code !== 'PAN_UNAUTHORIZED'
+    const expired = code === 'UNAUTHORIZED'
     expect(f.unauthorized).toHaveBeenCalledTimes(expired ? 1 : 0)
     expect(f.signal.aborted).toBe(true)
     expect(f.timers.mock.calls.filter(([, delay]) => delay === 3000)).toHaveLength(expired ? 0 : 1)
@@ -680,11 +703,6 @@ function deferredResponses(f: ReturnType<typeof fixture>, readPath: string) {
 
 function observeActivity(f: ReturnType<typeof fixture>, tasks: OfflineActivity['tasks']) {
   f.client.setQueryData(offlineKeys.activity, { source, tasks })
-  f.client.setQueryData(panKeys.account, {
-    connected: true,
-    account: { id: source.account_id },
-    directory: source.directory
-  })
   const observer = new QueryObserver(f.client, {
     queryKey: offlineKeys.activity,
     queryFn: ({ signal }) => apiGet<OfflineActivity>('/api/offline/tasks', undefined, signal),
@@ -743,24 +761,6 @@ for (const scan of [
     await vi.advanceTimersByTimeAsync(0)
     expect(f.client.getQueryData(taskKeys.all)).toEqual([finishedScan])
     expect(reads).toHaveLength(1)
-  })
-
-  test(`${scan.name}: a response from the old account is not inserted after a source switch`, async () => {
-    const f = fixture()
-    f.client.setQueryData(taskKeys.all, [])
-    const { result, reads } = deferredResponses(f, '/api/tasks')
-    const mutation = operation(f.client, scan.useOperation).execute(scan.input)
-    await vi.advanceTimersByTimeAsync(0)
-    f.client.setQueryData(panKeys.account, {
-      connected: true,
-      account: { id: 'acc2' },
-      directory: { id: 'dir2' }
-    })
-    result.resolve(Response.json(queuedScan))
-    await vi.advanceTimersByTimeAsync(0)
-    expect(f.client.getQueryData(taskKeys.all)).toEqual([])
-    reads[0]!.resolve(Response.json([]))
-    await mutation
   })
 }
 
@@ -880,11 +880,6 @@ for (const { action, useOperation } of [
     await vi.advanceTimersByTimeAsync(0)
     const nextSource = { account_id: 'acc2', directory: { id: 'dir2', name: 'New', path: '/New' } }
     const current = { source: nextSource, tasks: [] }
-    f.client.setQueryData(panKeys.account, {
-      connected: true,
-      account: { id: 'acc2' },
-      directory: nextSource.directory
-    })
     f.client.setQueryData(offlineKeys.activity, current)
     result.resolve(Response.json(original))
     await vi.advanceTimersByTimeAsync(0)

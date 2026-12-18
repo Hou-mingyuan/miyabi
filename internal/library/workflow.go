@@ -357,7 +357,9 @@ func ensureScanTask(ctx context.Context, taskClient *ent.TaskClient, source doma
 			existing.Scan = domain.ScanProgress{Stage: "queued", CurrentPath: source.Directory.Path}
 			existing.ReusedTasks = nil
 			existing.ObsoleteCodes = nil
+			existing.ObsoleteSubtitles = nil
 			existing.RemovedCodes = nil
+			existing.RemovedSubtitles = nil
 			existing.ExportedCodes = nil
 		}
 		existing.MetadataOnly, existing.FolderCatalog = metadataOnly, folderCatalog
@@ -400,12 +402,21 @@ func (s *Service) EnqueueScan(ctx context.Context, source domain.LibrarySource) 
 // EnqueueScanMode queues a scan that either auto-completes metadata or keeps
 // only the local data.
 func (s *Service) EnqueueScanMode(ctx context.Context, source domain.LibrarySource, metadataOnly bool) (domain.TaskInfo, error) {
-	return s.enqueueScanWith(ctx, source, false, metadataOnly, false, false, task.StatusQueued, task.StatusRunning)
+	return s.enqueueScanMode(ctx, source, metadataOnly, false, false)
 }
 
 // EnqueueSyncMode queues an incremental scan that only completes pending movies.
 func (s *Service) EnqueueSyncMode(ctx context.Context, source domain.LibrarySource, metadataOnly bool) (domain.TaskInfo, error) {
-	return s.enqueueScanWith(ctx, source, false, metadataOnly, true, false, task.StatusQueued, task.StatusRunning)
+	return s.enqueueScanMode(ctx, source, metadataOnly, true, false)
+}
+
+// enqueueScanMode is the shared entry for full/incremental/rebuild scans of
+// one source. A rebuild always performs a full walk.
+func (s *Service) enqueueScanMode(ctx context.Context, source domain.LibrarySource, metadataOnly, incremental, rebuild bool) (domain.TaskInfo, error) {
+	if rebuild {
+		incremental = false
+	}
+	return s.enqueueScanWith(ctx, source, rebuild, metadataOnly, incremental, false, task.StatusQueued, task.StatusRunning)
 }
 
 // EnqueueCatalogScan queues a root-folder discovery scan for a cloud source.

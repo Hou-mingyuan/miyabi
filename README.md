@@ -2,9 +2,12 @@
 
 A one-stop Jav management platform supporting 115, Guangya, PikPak, and Emby.
 
-Miyabi also supports local media scraping and subscriptions, and can serve as an underlying service for Emby.
+Miyabi also supports local media scraping and subscriptions, and can serve as an underlying service for Emby and Jellyfin.
 
 [Telegram Channel](https://t.me/miyabi_cn) | [中文](README_CN.md)
+
+> [!IMPORTANT]
+> We strongly recommend deploying this project with AI. In mainland China, you can use [https://docker.1ms.run](https://docker.1ms.run) for Docker image acceleration.
 
 ## Project Preview
 
@@ -62,12 +65,12 @@ All settings are configured through environment variables. Defaults are used whe
 | `MIYABI_LOG_LEVEL`       | Log level: `debug`, `info`, `warn`, or `error`                          | `info`                                                |
 | `MIYABI_LISTEN`          | HTTP listen address                                                     | `:8080`                                               |
 | `MIYABI_DATA_DIR`        | SQLite and image cache directory                                        | `/app/data` in the container, `./data` for the binary |
-| `MIYABI_EMBY_DIR`        | STRM and media export directory                                         | `$MIYABI_DATA_DIR/emby`                               |
+| `MIYABI_EMBY_DIR`        | STRM and media export directory shared by Emby and Jellyfin             | `$MIYABI_DATA_DIR/emby`                               |
 
 If deployed behind a reverse proxy such as nginx, set `MIYABI_TRUSTED_PROXIES` to the IP used by the proxy to connect to Miyabi so client IPs are identified correctly.
 
 > [!NOTE]
-> Emby settings (STRM/metadata output directory, server address, API key, library path, etc.) and the Miyabi external service address are configured in the Web UI under Settings → Output Targets after startup; when the external address is left empty it is inferred from the listen port and LAN IP. The default output directory is `/app/data/emby` (host: `/path/to/data/emby`); mount it into the Emby container as a media library.
+> Emby and Jellyfin settings (STRM/metadata output directory, server address, API key, library path, etc.) and the Miyabi external service address are configured in the Web UI under Settings → Output Targets after startup; when the external address is left empty it is inferred from the listen port and LAN IP. The default output directory is `/app/data/emby` (host: `/path/to/data/emby`); mount it into the Emby and Jellyfin containers as a media library.
 
 ## FAQ
 
@@ -80,6 +83,14 @@ If deployed behind a reverse proxy such as nginx, set `MIYABI_TRUSTED_PROXIES` t
    An invalid magnet link creates no task. If the cloud drive rejects a submission and no earlier attempt is pending, the task shows as failed and you can cancel it immediately. For temporary errors, Miyabi retries each magnet up to five times, normally after intervals of 1, 2, 4, 8, and 16 minutes. The drive may require a longer wait when rate limiting applies. Restarting Miyabi preserves the retry count.
 
    A timed-out request may have reached the drive. Miyabi checks the drive's task list before trying again. If retries stop while the outcome is still unknown, check the task in the drive's app before selecting **Cancel**. If the task still doesn't appear, select **Cancel** again at least 10 minutes after your first cancellation request to close the local record.
+
+3. **Playing a Guangya movie fails, or SenPlayer reports it cannot get the playback stream?**
+
+   Guangya does not support transcoding (HTTP 502 from `/api/play/qualities` is expected) and rate-limits URL generation and downloads by source IP. On a server, proxy the URL-generation API and Emby/Jellyfin media fetching, or use a 302 redirect proxy (e.g. fntv-proxy) so the client downloads the direct link.
+
+4. **Actor gallery images do not load, or logs show `resolved to private/loopback IP 198.18.0.x`?**
+
+   When Clash / mihomo on the server runs TUN with DNS in `fake-ip` mode, source domains (such as `av-league.com` and `minnano-av.com`) resolve to Fake-IP addresses in `198.18.0.0/15`. Miyabi's SSRF protection rejects private/loopback addresses, so the actor gallery endpoint returns 500; avatars, scraping, and actor enrichment may also fail. Change mihomo's `dns.enhanced-mode` to `redir-host` (or exclude the affected domains in `fake-ip-filter`) so domains resolve to real public IPs, then reload mihomo and refresh the page.
 
 ## NSFW Warning
 

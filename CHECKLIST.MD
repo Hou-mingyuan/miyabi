@@ -18,14 +18,14 @@
 | 三、一致性（契约、多源语义、API、交互规范） | `CONS-*` | 4 | 8 | 2 | **14** |
 | 四、无效冗余（死代码、重复实现、未清理脚手架） | `RED-*` | 0 | 4 | 4 | **8** |
 | 五、过度设计（过重抽象、接口污染、微文件碎片） | `OVER-*` | 0 | 4 | 3 | **7** |
-| 六、过度兜底（吞错、宽泛降级、僵尸重试、错配） | `FALL-*` | 4 | 7 | 0 | **11** |
+| 六、过度兜底（吞错、宽泛降级、僵尸重试、错配） | `FALL-*` | 4 | 8 | 0 | **12** |
 | 七、流程统一性（全链路闭环、状态机、基础设施收口） | `FLOW-*` | 3 | 10 | 0 | **13** |
-| **总计（有效待办/已完成）** | — | **18** | **49** | **15** | **82** |
+| **总计（有效待办/已完成）** | — | **18** | **50** | **15** | **83** |
 
 ### 优先修复路线（P0 速览）
 
-1. **安全与数据完整性** `FLOW-001`（`/api/image` SSRF）、`CONS-004`（部分完成，MPV 的 UA 截断已修复，参数注入风险待复核）、~~`CONS-001`（`File.file_id` 跨账号全局唯一碰撞）~~（已完成）、`FALL-001`（存储源加载失败保存清空全量源）、`FLOW-002`（部分完成，登录查询已移出提交锁，断连与改挂载漏锁等问题仍待处理）。
-2. **线上定时炸弹与核心可用性**：`FALL-004`（30 天 `PruneTasks` 击穿离线投影 500）、`FLOW-003`（`panKeys.account` 孤儿键致掉线刷新断链）、~~`CONS-002`（PikPak 404/200/403 错分）~~（已完成）、~~`FALL-002`（离线提交无限重试）~~（已完成）、`FALL-003`（`FileID==""` 阻塞换源）。
+1. **安全与数据完整性** ~~`FLOW-001`（`/api/image` SSRF）~~（已完成）、`CONS-004`（部分完成，MPV 的 UA 截断已修复，参数注入风险待复核）、~~`CONS-001`（`File.file_id` 跨账号全局唯一碰撞）~~（已完成）、`FALL-001`（存储源加载失败保存清空全量源）、~~`FLOW-002`（`Drive.commit` 全局锁契约失效，且 `refreshAccountTokens` 脱离 `Close()` 生命周期）~~（已完成）。
+2. **线上定时炸弹与核心可用性**：~~`FALL-004`（30 天 `PruneTasks` 击穿离线投影 500）~~（已完成）、~~`FLOW-003`（`panKeys.account` 孤儿键致掉线刷新断链）~~（已完成）、~~`CONS-002`（PikPak 404/200/403 错分）~~（已完成）、~~`FALL-002`（离线提交无限重试）~~（已完成）、~~`FALL-003`（`FileID==""` 阻塞换源）~~（已完成）。
 3. **重度并发与性能卡顿**：~~`PERF-001`（`metadata.Service` 8 槽饿死与假取消）~~（已完成）、~~`PERF-002`（`image.Cache.artwork` 独占锁串联全库）~~（已完成）、~~`PERF-003`（云盘目录模式逐文件夹写事务）~~（已完成）、~~`PERF-004`（`publishMovie` 令 `dirCache` 失效并双倍拉目录）~~（已完成）、~~`PERF-005`（PikPak 单例污染与缓存无界泄漏）~~（已完成）、~~`PERF-006`（`offline.updateTask` 事务内独立查库与 `advance` 锁后竞态）~~（已完成）。
 4. **阻断性界面交互**：~~`UI-002`（播放器小屏竖排侧栏压扁视频区）~~（已完成）。
 
@@ -559,15 +559,19 @@
   - 超时后优先核对远端，已取得回执但写入失败时按回执补记。结果仍未知时保留同账号磁力去重与取消保护，只有用户在首次请求取消满 10 分钟后再次取消才能强制结束未确认的本地记录。
 - **回归测试** `go test -mod=readonly ./internal/offline ./internal/pan` 通过，覆盖明确拒绝、限流、重启、重试耗尽、迟到任务、跨目录取消、回执写入失败和自动下载状态。
 
-### `[FALL-003]` [P0] `offline` 强制要求 `remote.FileID != ""`，导致 0% 卡死/失败任务的自动换源与清理大面积失效
+### `[FALL-003]` [P0] [已完成] `offline` 强制要求 `remote.FileID != ""`，导致 0% 卡死/失败任务的自动换源与清理大面积失效
 - **定位**：`internal/offline/control.go:224-235`、`internal/offline/submit.go:76-78`、`internal/offline/service.go:73`
 - **问题**：
   - 0% 停滞（`zeroProgressTimeout = 15m`）或直接失败的离线任务在网盘侧尚未生成目录/文件，`remote.FileID` 天然为 `""`。
   - 但 `control.go:225-227` 与 `submit.go:76-78` 均硬性判定 `if remote.FileID == "" { return KindConflict }`，导致自动换源、手动「尝试下一条」及重复磁力清理几乎 100% 触发冲突并进入无限重试。
 - **解决方案**：
   - 仅在 `remote.FileID != ""` 时检查 `remoteHasVideo`；当远端状态为失败或 0% 进度且 `remote.FileID == ""` 时，直接跳过视频检查执行 `RemoveOffline`。
+- **已完成**
+  - `checkRemovalTarget`（`internal/offline/submit.go`）仅在 `remote.FileID != ""` 时要求 `remoteHasVideo`；失败任务、排队任务（`OfflineStatusWaiting`）与已知 0% 进度的进行中任务直接跳过视频检查执行 `RemoveOffline`，并校验任务目录归属防止误删其他目录历史。
+  - 换源（`control.go`）与重复磁力清理（`submit.go`）共用同一判定；对「失败 + 进度未知 + 无位置」的历史任务绕过缓存重查一次（`confirmFailedTask`），失败任务重新进入运行时重置观察窗口。
+- **回归测试** `go test -mod=readonly ./internal/offline` 通过；覆盖 0% 停滞、排队（含进度未知）、失败部分进度、未知进度失败重查、删除失败重试、历史任务复用/保护与跨目录校验。
 
-### `[FALL-004]` [P0] `offline/projection.go` 查不到 `ScanTaskID` 即 500，与 30 天自动清理任务冲突构成定时瘫痪
+### `[FALL-004]` [P0] [已完成] `offline/projection.go` 查不到 `ScanTaskID` 即 500，与 30 天自动清理任务冲突构成定时瘫痪
 - **定位**：`internal/offline/projection.go:239-243`、`internal/app/app.go:54-55, 394-403`
 - **问题**：
   - `app.go:54, 395` 每日运行 `maintenance.PruneTasks` 删除超过 30 天的已完成 `Task` 记录；而 `projection.go:239-243` 遇到 `record.ScanTaskID != 0` 却在 `tasks` 表中查不到该任务时直接 `return nil, fmt.Errorf(...)`。
@@ -575,6 +579,11 @@
   - 另：`latestOfflineTasks:287` 按初始 `Hash` 分组而投影输出换源后的 `currentHash`，换源后活动列表会出现重复项，且 `activityFor` 同账号跑两遍全表 `GROUP BY`。
 - **解决方案**：
   - `scans[record.ScanTaskID]` 未命中时视为扫描已结束（记录 warn 不再报错）；合并 `activityFor` 冗余查询并对 `ActivityForCode` 批量查询消除多账号 N+1。
+- **已完成**
+  - `projection.go` 查不到 `ScanTaskID` 时视为历史扫描已结束，不再返回 500，并将同批次缺失引用汇总记录一条 `slog.WarnContext` 告警。
+  - `latestOfflineTasks` 合并 `activityFor` 的进行中/历史两轮查询为单条 SQL：按挂载范围与初始磁力保留最新工作流，按换源后的 `currentHash` 去重（活动任务优先），按 `UpdatedAt` 保留每个挂载最近 50 条历史。
+  - `submissions` 跨挂载批量索引扫描与文件记录（文件键含账号、根目录与文件 ID）；`Activity` 与 `ActivityForCode` 均一次查询全部挂载，消除多账号 N+1。
+- **回归测试** `go test -mod=readonly ./internal/offline` 通过；覆盖缺失扫描阶段回退、重新提交判定、缺失扫描告警、换源后 `currentHash` 去重，以及多挂载 `Activity`/`ActivityForCode` 的单次批量查询与文件索引隔离。
 
 ### `[FALL-005]` [P1] [已完成] `metadata.Service.resolve` 全局判定 `authoritative`，将非 FANZA 官方源网络故障伪装为 `NotFound`
 - **定位**：`internal/metadata/service.go:125-131, 194-198, 218-235, 265-277`、`internal/metadata/providers/policies.go:12-54`
@@ -589,16 +598,21 @@
   - HEYZO 适配新版 Next.js 站点：请求 `/movie/<id>` 并携带 `Accept: text/html`，以 canonical 校验影片身份，解析新版影片信息、日文配信日、`download.whole` 时长（为 0 时回退 `attribute_id=19` 的 `full` 时长）、评分、剧情、演员/标签/系列，并将公开图库缩略图还原为原图（跳过锁定图与异源图片）。
 - **回归测试** `go test -mod=readonly ./...` 全部通过；新增官方源冲突/前缀消歧、HEYZO 新版解析与时长回退用例。另经本地代理实测：Caribbeancom/OnePondo 真实样本 32 个番号中 15 个同号双命中均返回 `KindConflict`、17 个单命中正确、47 个前缀查询全部正确且缓存命中；HEYZO 新版真实样本 19 个番号元数据、缓存与图库解析全部通过。
 
-### `[FALL-006]` [P1] 磁力聚合吞掉全源封禁并缓存 5 分钟空结果，`freejavbt` 绕过超时，`hasHanziWithoutKana` 系统性误标字幕
-- **定位**：`internal/magnet/aggregator.go:105-118, 134-164`、`internal/catalogue/magnets.go:55-64`、`internal/freejavbt/client.go:145-171`、`internal/magnet/quality.go:67-70, 109-121`
+### `[FALL-006]` [P1] [已完成] 磁力聚合吞掉全源封禁并缓存 5 分钟空结果，`freejavbt` 绕过超时，`hasHanziWithoutKana` 系统性误标字幕
+- **定位（修复前）**：`internal/magnet/aggregator.go:105-118, 134-164`、`internal/catalogue/magnets.go:52-60`、`internal/freejavbt/client.go:145-171`、`internal/magnet/quality.go:67-70, 109-121`、`internal/magnet/picker.go:104-125, 149-158`
 - **问题**：
-  - `ErrBlocked`（CF/403）不计入熔断器，且 `activeSources = len(sources) - skipped - blocked` 在全源被封时等于 0，静默返回空切片和 `err = nil`，并被 `catalogue/magnets.go:56` 缓存 5 分钟。
-  - `freejavbt/client.go:149-156` 用同步 `group.Do` + `context.WithoutCancel(ctx)` 无视聚合器 8s 超时，拖长聚合至 15s+。
-  - `hasHanziWithoutKana:109-121` 只要标题无假名且含 ≥ 2 个汉字就判定 `HasSubtitle = true`，纯汉字日文片名/演员名均被误判中文字幕（在 `Picker` 中直接加 10000 分并决定强制筛选）。
+  - 聚合器将 `ErrBlocked` 排除在熔断和失败统计之外。所有参与查询的来源均被封禁时，返回的空结果会被缓存 5 分钟，后台刷新时还会覆盖已有资源。
+  - `freejavbt` 使用同步 `group.Do` 等待已脱离调用方上下文的共享请求，超过聚合器默认的 8 秒期限后仍可能阻塞。
+  - `hasHanziWithoutKana` 将去除版本词后无假名且含至少两个汉字的片名或演员名误判为字幕证据。推断只添加字幕标签，不改变站点的 `HasSubtitle` 字段，但可通过 `Picker` 的字幕必选筛选。偏好字幕时，推断加 5000 分，站点确认加 10000 分。
 - **解决方案**：
-  - `ErrBlocked` 触发冷却，且全部非跳过源均失败或被封时返回 `KindUpstream`；`freejavbt` 改 `DoChan + select ctx.Done()`；移除或收窄 `hasHanziWithoutKana` 仅匹配明确中文标记或简体特有字。
+  - 统一来源失败的处理逻辑，分离调用方等待期限与共享请求超时，移除仅凭汉字推断字幕的规则。
+- **已完成**
+  - `ErrBlocked` 计入连续失败，沿用连续失败 3 次后冷却 5 分钟的规则。至少一个来源参与且全部不可用时返回 `KindUpstream`，保留封禁错误链。首次查询失败不写入空缓存，刷新失败保留旧值。全部跳过仍返回正常空结果，部分成功沿用原缓存策略。
+  - `freejavbt` 改用 `DoChan` 和 `select` 监听 `ctx.Done()`。单个调用方可按自己的期限退出，其他调用方仍能复用请求。共享请求独立超时，默认 15 秒，涵盖限流等待和 HTTP 请求。
+  - 移除 `hasHanziWithoutKana`，保留站点标志、字幕关键词及 `FHDC`、`-C`、`-CH`、`-UC` 等标记，保持 `Picker` 计分和筛选规则不变。
+- **回归测试** 修复前 6 项定向测试均复现问题。修复后 `internal/magnet`、`internal/catalogue`、`internal/freejavbt` 共 40 项定向测试及 `git diff --check` 通过。超时测试使用虚拟时钟和模拟 HTTP 请求，验证了调用方第 8 秒退出后，另一调用方第 10 秒仍能取得同一次请求的结果。因 `CGO_ENABLED=0`，未运行 `-race`。
 
-### `[FALL-007]` [P1] 演员跨语言归并误合未知性别演员、共享 ID 混入姓名索引且 `RebuildIdentities` 吞错
+### `[FALL-007]` [P1] [已完成] 演员跨语言归并误合未知性别演员、共享 ID 混入姓名索引且 `RebuildIdentities` 吞错
 - **定位**：`internal/actors/reconcile.go:35-96, 367-379, 530-565, 607-617, 724-726`
 - **问题**：
   - `MergeMovieCrossLanguage:64-95` 仅跳过 `GenderMale`，但约 20 个 provider 写入的性别为空/`unknown`，缺 `femaleCast` 时会把同片 1 名日文女优与 1 名未标性别的男优/欧美演员不可逆地合并为同一人。
@@ -606,24 +620,41 @@
   - `reconcile.go:724-726` 静默吞掉 `RebuildIdentities` 中的 reconcile 失败。
 - **解决方案**：
   - 仅在有 `femaleCast` 或双侧明确标注 `female` 时执行自动跨语言合并；将 `idKeys` 与姓名索引结构拆分；透传 `RebuildIdentities` 的错误。
+- **已完成**
+  - `MergeMovieCrossLanguage` 按 profile 聚合所有同片 actor 行的性别证据：任一 actor 行明确为男性即排除该 profile；无 `femaleCast` 时仅双侧 profile 均显式标注 `female` 才执行自动合并，避免未知性别男优/欧美演员被误合。
+  - `profileIdentity` 新增独立 `ids` 字段存放共享 provider ID，`newProfileIdentity` 不再把 ID 写入姓名 `index`；增量路径按 `entry.ids` 排队 `sharedIDs`，全量 reconcile 使用独立 `idOwner` 做共享 ID 合并，姓名匹配与共享 ID 隔离。
+  - `rebuildIdentities` 不再仅记录 warn 后返回成功，直接透传最终 reconcile 错误给 `RebuildIdentities`/API 调用方。
+- **回归测试** `go test -mod=readonly ./internal/actors` 通过；覆盖双侧未知/单侧未知/显式 female/已知 male 与 profile 含 male 行、共享 ID 不泄漏进姓名索引及不与同名匹配键误合、跨批次共享 ID 桥接保持有效、reconcile 失败时重建错误透传且已提交的清空重建结果保留。
+- **遗留风险**：修复前已因误合而删除的 profile 无法自动拆分恢复；无 `femaleCast` 且两侧性别为 `unknown` 的合法跨语言别名不再自动合并，依赖后续别名/导入或人工确认。
 
-### `[FALL-008]` [P1] 本地扫描 NFO/字幕回退漏判单影片目录致平铺目录串写，且吞掉海报读取失败
+### `[FALL-008]` [P1] [已完成] 本地扫描 NFO/字幕回退漏判单影片目录致平铺目录串写，且吞掉海报读取失败
 - **定位**：`internal/library/scan/local.go:138-166, 295-312, 370-381`、`internal/library/scan/local_ingest.go:191, 211`
 - **问题**：
   - `findMatchingNFO:308` 与 `findMatchingSubtitles:377` 在精确匹配为空且目录恰好有 1 个 `.nfo`/字幕时直接兜底绑定，**未检查目录是否只含一部影片**（对比云盘 `identity.go:118-136` 严格检查 `!shared`）。平铺目录下其余 N-1 部影片都会被串写同一份错误 NFO/字幕。
   - `local_ingest.go:191, 211` 静默忽略海报读盘和 `images.Restore` 错误，无任何日志。
 - **解决方案**：
   - 在处理每个 `dirGroup` 前判断是否仅含单一影片，仅非共享目录启用唯一 NFO/字幕回退；海报读取/解码失败补记 `slog.WarnContext`。
+- **已完成**
+  - `findMatchingNFO` 仅保留 `<媒体 stem>.nfo` 与 `<媒体/目录番号>.nfo` 精准匹配，移除通用 `movie.nfo` 候选和「目录仅 1 个 NFO」猜测兜底；匹配失败视为无 NFO，由现有 Pending 刮削流程重新获取元数据。
+  - `findMatchingSubtitles` 移除「目录仅 1 个字幕」兜底，仅按媒体 stem 或番号前缀精准关联；共享目录不再串写 NFO/字幕。
+  - `prepareMedia` 为海报读取失败、空海报、fanart 读取失败及 `images.Restore` 失败补记 `slog.WarnContext`，保持原有 best-effort 与 sidecar 指纹重试语义。
+- **回归测试** `go test -mod=readonly ./internal/library/scan` 通过；覆盖共享平铺目录不串写 NFO/字幕、精准命名仍正确绑定、标准 `movie.nfo` 仅在媒体名为 `movie` 等精准场景生效，以及海报/fanart 读取与解码失败告警且保留重试。
+- **遗留风险**：外部 NFO/字幕若未按媒体名或番号精准命名，将不再被自动采用而改为重新刮削/不挂字幕；文件名与目录均无番号且仅靠通用 `movie.nfo` 才能识别的文件会被跳过（不再猜测归属）。
 
-### `[FALL-009]` [P1] 字幕搜索吞掉全部上游错误伪装 `200 []`；多处通知/探测吞错；本地缺文件错报 500
+### `[FALL-009]` [P1] [已完成] 字幕搜索吞掉全部上游错误伪装 `200 []`；多处通知/探测吞错；本地缺文件错报 500
 - **定位**：`internal/subtitle/finder.go:51-87`、`internal/subtitle/subtitlecat.go:62-82`、`internal/subtitle/service.go:351`、`internal/api/strm.go:40`、`internal/strm/relay.go:60`、`internal/api/playback.go:170-180`
 - **问题**：
   - `Finder.Search` 不返回 `error`，全部字幕源故障时伪装为空切片，且候选番号循环未检查 `ctx.Err()`；`SubtitleCatProvider` 详情页全败同样返回 `nil, nil`。
   - `subtitle.Service.notify`、`api/strm.go:40`（`Probe`）、`strm/relay.go:60`（`MPVTargets`）静默丢弃错误不打日志；`localStreamHandler` 遇到 `os.ErrNotExist` 透出裸错误被映射为 500 而非 404。
 - **解决方案**：
   - `Finder.Search` 返回 `([]Candidate, error)`（仅在全源失败时报错）并检查 `ctx.Err()`；补齐各静默吞错点日志；`localStreamHandler` 将 `os.IsNotExist` 映射为 `domain.KindNotFound`。
+- **已完成**
+  - `Finder.Search` 改为返回 `([]Candidate, error)`，循环前后检查 `ctx.Err()`；`search` 按 provider 汇总错误，仅当全部来源失败且无成功来源时返回合并错误，部分失败保留成功结果并继续记录 warn；`Service.Search` 将全源失败包装为 `KindUpstream` 返回，取消场景透传 `ctx.Err()`。
+  - `SubtitleCatProvider.Search` 收集每个详情页的请求/非 200 错误：全部失败返回合并错误，部分失败记录一条汇总 warn 并返回成功页候选。
+  - `finishFiles` 通知失败、`api/strm.go` HEAD 探测失败、`strm/relay.go` `MPVTargets` 直链解析失败均补记 `slog.WarnContext`，保留原有降级行为；`localStreamHandler` 对 `os.Open` 的 `os.ErrNotExist` 显式映射为 `domain.KindNotFound` 并返回明确提示（此前 `domain.KindOf` 已能将裸缺文件错误映射为 404）。
+- **回归测试** `go test -mod=readonly ./internal/subtitle ./internal/api ./internal/strm` 通过；覆盖全源失败返回错误、部分失败保留结果、健康空结果继续尝试宽松番号、取消不调用 provider、Service 上游错误映射、SubtitleCat 全败报错/部分失败日志、字幕通知失败日志、HEAD Probe 失败日志与降级重定向、MPV 直链失败日志与 relay 兜底、本地缺文件 404 提示。
 
-### `[FALL-010]` [P1] `Drive.Accounts` 吞错并永留 6 小时假连接缓存；光鸭路径与 PikPak 配额降级吞错
+### `[FALL-010]` [P1] [已完成] `Drive.Accounts` 吞错并永留 6 小时假连接缓存；光鸭路径与 PikPak 配额降级吞错
 - **定位**：`internal/drive/accounts.go:298-352`、`internal/drive/account_ops.go:36-118`、`internal/guangya/client.go:757-760, 978-980, 997-1005`、`internal/pikpak/client.go:478-487`
 - **问题**：
   - `Accounts:338-342` 串行直调 `client.Account`（无 401 刷新重试、无 `singleflight`），把临时网络/限流错一律吞成 `Connected: false` 且丢弃 `Directory`；缓存超 6 小时后异步刷新若非 401 失败，陈旧的 `Connected: true` 永不失效，每次请求继续返回假在线并反复起后台 goroutine；且重登漏调 `invalidateAccountStatus`，`statusGeneration` 为全局计数器互相误伤。
@@ -631,6 +662,12 @@
 - **解决方案**：
   - `Accounts` 并发复用 `AccountStatusFor`（按 `accountID` `singleflight` 与独立 generation），重登立即失效状态缓存，后台刷新失败记录退避或清陈旧态；
   - `nameOf`/`pathFor`/`vodURL` 透传鉴权/限流/取消错误；修复 `pikpak.space` 空结果覆写原错 Bug。
+- **已完成**
+  - `Drive` 状态缓存改为按账号 generation 并新增独立 `statusRefresh` singleflight：`AccountStatusFor` 按 `accountID+generation` 合并并发上游调用并处理 401 刷新重试；`saveAccountTokens` 成功后立即 `invalidateAccountStatus`；刷新失败会删除陈旧缓存并记录 warn，不再永久返回假在线或反复启动后台刷新。
+  - `Accounts` 按账号并发复用了 `AccountStatusFor`：凭据为空或明确 unauthorized 的账号保持 `Connected:false`，临时网络/限流错误聚合返回 error 而不再伪装断开；账号间 generation 互不影响。
+  - 光鸭 `directory`/`pathFor`/`pathFromIDs` 改为返回 error 并由 `List`/`Info` 透传：鉴权（401/403/业务 unauthorized）、限流（`KindRateLimited` 与 HTTP 429）及取消/超时向上返回，普通 detail 查找失败保持 best-effort 空名称；`vodURL` 仅对非致命首路径失败尝试旧命名空间兜底，鉴权/限流/取消时不再盲发旧路径，兜底失败合并双方错误。
+  - `pikpak.space` 改为显式分支：fallback 空成功时保留首请求原错，首请求空成功而 fallback 报错时返回 fallback 错，双方均错用 `errors.Join` 保留，fallback 成功仍使用其结果。
+- **回归测试** `go test -mod=readonly ./internal/drive ./internal/guangya ./internal/pikpak` 通过；覆盖 `Accounts` 401 刷新重试、临时错误透传、重登缓存失效、后台刷新失败清陈旧态、并发单飞与多账号并发、按账号 generation 隔离、光鸭目录鉴权/限流/取消透传与 VOD 兜底分类、PikPak 配额错误保留与 fallback 成功。
 
 ### `[FALL-011]` [P1] [已完成] 前端 `movie-detail-cache.ts` 键碰撞将磁力数组伪装成影片详情致渲染崩溃
 - **定位**：`web/src/api/keys.ts:28-29`、`web/src/api/movie-detail-cache.ts:8-21, 38-49`、`web/src/api/discover.ts:216-229`、`web/src/api/play.ts:63-70`、`web/index.html:16-22`
@@ -645,22 +682,47 @@
   - 首屏主题脚本仅读取自身写入的 Zustand 持久化值，评估后不增加损坏值白名单校验（避免过度防御）。
 - **回归测试** `cd web && npm test && npm run typecheck && npm run lint` 全部通过（新增磁力 key 命名空间、缓存形状守卫、`apiDelete` keepalive 与会话释放失败上报用例）。
 
+### `[FALL-012]` [P1] [已完成] 「重新刮削失败影片」未设 Rebuild，命中 10 分钟负缓存秒失败
+- **定位**：`internal/library/movie_actions.go:190-200`（`rescrapeJobs`）、`internal/library/scrape/scrape.go:528`、`internal/metadata/service.go:463-476, 609-634`
+- **问题**：
+  - 批量重试入口 `RescrapeFailed` 生成的 `ScrapeJob` 未设置 `Rebuild`：`resolveMetadata` 传 `Refresh: false`，`metadata.Service` 直接读取 `metadata_caches` 中 10 分钟内缓存的 `ErrNotFound` 负结果（缓存为 `Result=nil`），用户点「重新刮削失败影片」会把上次失败结果原样秒返、不重新请求来源。
+  - 单影片「重新刮削」（`scan.RescrapeMovie`）本就以 `Rebuild: true` 入队，两个入口行为不一致；实机日志中 66 个「来源未找到」失败任务有 34 个在 10ms 内结束。
+- **解决方案**：
+  - 批量重试同样以 `Rebuild: true` 入队，使 `resolveMetadata` 传 `Refresh: true` 绕过元数据正/负缓存重新查询各来源，与单影片重新刮削语义一致。
+- **已完成**
+  - `rescrapeJobs` 生成的每个 `ScrapeJob` 设置 `Rebuild: true`；`RescrapeFailed` 注释明确重试绕过负缓存。未新增字段或改动 metadata 缓存策略，避免过度设计。
+- **回归测试** `go test -mod=readonly ./internal/library/... ./internal/metadata ./internal/api ./internal/tasks` 通过；`TestRescrapeFailedQueuesOnlyFailedMoviesAndMarksThemPending` 断言批量任务均为 Rebuild，新增 `TestResolveMetadataForwardsRebuildAsRefresh` 锁定 Rebuild→Refresh，负缓存绕过由既有 `TestRefreshBypassesSuccessfulAndMissingSourceCaches` 覆盖。
+- **遗留风险**：`Rebuild: true` 同时绕过正缓存，批量重试会重新请求所有来源；与单影片重新刮削行为一致。
+
 ---
 
 ## 七、流程统一性（端到端核心链路、状态机与基础设施收口）
 
-### `[FLOW-001]` [P0] `/api/image` -> `javdb.FetchMedia` 脱离全站 SSRF 体系；`netx.SafeTransport` 双查 DNS 且代理场景易误拦
+### `[FLOW-001]` [P0] [已完成] `/api/image` -> `javdb.FetchMedia` 脱离全站 SSRF 体系；`netx.SafeTransport` 双查 DNS 且代理场景易误拦
 - **定位**：`internal/api/discover.go:111-114, 273-286`、`internal/catalogue/service.go:294-300`、`internal/javdb/media.go:20-45`、`internal/netx/ssrf.go:113-141, 182-260, 287-320`
 - **问题**：
   - `GET /api/image?url=...` 经 `catalogue.Service.Media` 调用 `javdb.FetchMedia`，后者使用 `netx.NewRestyClient`（非 `NewSafeDownloadClient`）且仅检查 `parsed.Scheme == "https" && parsed.Host != ""`，无任何域名白名单或私网 IP 拦截，构成任意 HTTPS SSRF（默认未设 `MIYABI_ACCESS_PASSWORD` 时甚至免认证可触发）。
   - 另一方面，`netx.SafeDownload` 先 `ValidateSafeURL`（DNS #1）进 `SafeTransport` 后再查一次 DNS（DNS #2）；在走代理翻墙场景下 `transport.Proxy` 仍用本地 `DefaultResolver` 解析域名，遭 DNS 污染返回保留/回环 IP 时会误拦合法代理请求；且 `DialContext:232-256` 漏 `len(ips) == 0` 保护会返回 `nil, nil`。
 - **解决方案**：
-  - `javdb/media.go` 切至 `netx.NewSafeDownloadClient` 并加 JavDB 图床域名白名单；
-  - `SafeDownload` 仅做 URL 形态校验消除重复 DNS，补 `len(ips) == 0` 报错，并区分可信写死抓取域名与用户可控 URL 的代理 DNS 校验策略。
+  - `/api/image` 改为只接受后端签发的 HMAC 签名 token（`t` 参数），前端不再自行拼接任意 URL；后端在 API 响应出口统一把远端图片 URL 转换为签名代理地址，从根本上消除任意 URL SSRF 与图床白名单维护负担；
+  - `javdb.FetchMedia` 仅处理验签后的服务端选定 URL（保留 https、禁止重定向、4 MiB 上限与安全传输），`netx` 以服务端选定目标策略替代固定域名白名单。
+- **已完成**
+  - 新增 `internal/api/image_signer.go`：HMAC-SHA256 签发 `/api/image?t=<payload>.<sig>` 并使用常量时间校验；签名密钥持久化到 `dataDir/image-signing.key`，重启后旧签名地址仍有效；`respondWithStatus` 统一为影片、演员、订阅、播放历史等响应中的远端图片字段签名，本地路径与非图片字段保持原样。
+  - `imageHandler` 改为验签 `t` token 后按原始 URL 抓取，旧 `url=` 参数、缺失签名与篡改 token 均返回 400；`javdb/media.go` 移除 `jdbstatic.com` 域名白名单并改用 `netx.TrustedTargets()`，`netx` 移除 `TrustedHosts` 域名列表；直连仍解析并校验全部 IP，代理路径保留 URL 形态/私网字面量校验。
+  - `netx` 保留 `resolvePublicIPs` 的空 IP 报错与私网校验、`SafeDownload` 对安全 transport 的单次 DNS 校验；前端 `imageURL()` 不再拼 `/api/image?url=`，只对后端签名地址追加宽度，远端 URL 不经过前端伪造代理地址。
+- **回归测试** `go test ./internal/api ./internal/app ./internal/javdb ./internal/netx ./internal/catalogue ./internal/library`、`go build ./...` 与 `cd web && npm test && npm run typecheck && npm run lint` 全部通过（新增签名往返/篡改/持久化、响应图片字段签名与验签、非法 URL 拒绝、前端签名地址宽度与不再包装原始 URL 用例；golden 响应已更新为签名 URL）。
+- **遗留风险** 旧的无签名 `/api/image?url=` 请求不再兼容；若删除或重建 `image-signing.key`，已缓存或收藏的签名图片地址会失效，前端重新请求 API 即可获取新签名；后续新增返回远端图片的 API 字段必须纳入 `ImageSigner.signResponse`（或继续使用本地图片端点），否则前端将按原样直接加载外部 URL 而不走后端代理。
 
-### `[FLOW-002]` [P0] [部分完成] `Drive.commit` 全局锁契约失效，且 `refreshAccountTokens` 脱离 `Close()` 生命周期
+### `[FLOW-002]` [P0] [已完成] `Drive.commit` 全局锁契约失效，且 `refreshAccountTokens` 脱离 `Close()` 生命周期
 - **定位** `internal/drive/accounts.go:119-137, 183-248, 362-403`、`internal/drive/login.go`（`pollLogin`）、`internal/drive/account.go`（`acceptLogin`）、`internal/drive/account_session.go:94-130, 233-260`、`internal/drive/media.go:56-92`
-- **已完成** 随 `OVER-002` 将登录时的 `client.Account` 查询移出 `d.commit`。回归测试覆盖了查询阻塞期间启动新登录，以及阻止旧会话写入账号。
+- **已完成**
+  - 随 `OVER-002` 将登录时的 `client.Account` 查询移出提交锁，保留查询阻塞期间启动新登录与阻止旧会话写入账号的行为。
+  - `Drive.accountCommits` 以 64 个 `syncx.ContextLock` 按 `accountID` 分片，统一覆盖 token/挂载/账号删除写入与 `accountSession.Commit`/`CommitAccount`；`Drive.Commit` 按固定顺序锁全部分片。登录会话发布与落地改用 `storageProvider.sessionLock`，锁顺序固定为 provider 会话锁 -> 账号分片锁。
+  - `ResolveMedia` 在进入 `singleflight` 前直接核对 Drive 当前 `AuthorizationVersion(accountID)` 与会话版本并查询内存缓存，命中不再进入 `singleflight` 或获取提交锁；未命中结果在返回前再次核对当前版本，并移除 `MediaSession.WithSource` 依赖。
+  - `refreshAccountTokens` 在 `DoChan` 回调入口调用 `d.StartWork()` 并由 `defer done()` 覆盖上游刷新和写库；`StartAccountRefresh` 用 `sync.Once` 防重并在启动时立即巡检一次临期 token。
+- **回归测试**
+  - `go test ./internal/drive ./internal/app ./internal/library ./internal/offline` 与 `go vet ./internal/drive` 通过。
+  - 新增账号写路径锁覆盖、`Drive.Commit` 全分片协调、不同账号并行提交、`Commit`/`CommitAccount` 同账号互斥、挂载变更等待在途事务并拒绝旧会话、取消调用方后 `Close()` 等待后台刷新、启动立即巡检、媒体缓存命中绕过提交锁、在途解析遇切源拒绝等用例；并发定向用例连续 20 轮通过。
 - **问题**：
   - `removeAccount`/`saveAccountMount`/`markAccountInvalid` 修改账号与挂载状态时**未获取 `d.commit.Lock`**，无法阻止并发 `sess.Commit` 在断连后写入无主孤儿 `File`/`Movie`。
   - `ResolveMedia:59-91` 命中内存缓存后仍进 `singleflight` 并在 L87 调 `sess.WithSource(noop)` 抢占全局写锁。
@@ -669,15 +731,19 @@
   - 将 `d.commit` 细化为按 `accountID` 分片锁并覆盖 `removeAccount`/`saveAccountMount`。为 `ResolveMedia` 增加无锁内存缓存快路径（仅核对 `AuthorizationVersion`）。
   - `refreshAccountTokens` 接入 `d.StartWork()`；`StartAccountRefresh` 用 `sync.Once` 守卫并在启动时立即执行一次巡检。
 
-### `[FLOW-003]` [P0] `panKeys.account` 孤儿键致网盘掉线全局失效断链；三网盘登录路由/返回体与缓存刷新不统一
+### `[FLOW-003]` [P0] [已完成] `panKeys.account` 孤儿键致网盘掉线全局失效断链；三网盘登录路由/返回体与缓存刷新不统一
 - **定位**：`web/src/api/keys.ts:71-80`、`web/src/api/query-client.ts:21-39`、`web/src/api/library.ts:233-246`、`web/src/api/pan.ts:53-112, 139-200`、`internal/api/router.go:206-211`
 - **问题**：
   - 全仓无任何生产 `useQuery` 使用 `panKeys.account`（`['pan', 'account']`），实际键为 `panKeys.accounts` 与 6 小时缓存的 `panKeys.accountStatus(id)`。发生 `PAN_UNAUTHORIZED`/`PAN_DIRECTORY_REQUIRED`/`PAN_SOURCE_CHANGED` 时，`query-client.ts:28-35` 以 `exact: true` 失效孤儿键命中 **0 条缓存**，UI 持续显示过期状态；`library.ts:234` 读取 `panKeys.account` 恒为 `undefined` 令扫描任务源校验退化为死代码。
   - 路由与返回体割裂：115 走 `/pan/login` 返 `qr_code`，光鸭走 `/pan/guangya/login` 返 `qr_code_url`，PikPak 走 `/pan/pikpak/login` 返 `qr_code_url`；且 `pan.ts` 全部直调 `queryClient.invalidateQueries` 而绕过统一的 `refreshQueries`。
 - **解决方案**：
   - 删除 `panKeys.account`；`refreshPanState` 改为前缀失效 `panKeys.accounts`（`exact: false`），清理 `library.ts:234` 死守卫；统一网盘登录路由为 `/api/pan/:provider/login` 并统一返回 `qr_code_url`，所有失效统一经 `refreshQueries`。
+- **已完成**
+  - `web/src/api/keys.ts` 删除 `panKeys.account`，`panKeys.accounts` 作为前缀覆盖账号列表、`accountStatus` 与 `accountFiles`；`query-client.ts` 的 `refreshPanState` 改为前缀失效 `panKeys.accounts`，跳过失败 query 与在途 query（`cancelRefetch: false`），`library.ts` 的 `panKeys.account` 死守卫已删除。
+  - `web/src/api/pan.ts` 的缓存失效统一经 `refreshQueries`，登录查询按 `provider` 区分并使用 `qr_code_url`；`internal/api/router.go` 将登录接口收口为 `POST /api/pan/:provider/login` 与 `GET /api/pan/:provider/login/:id`，`provider` 仅允许 `115`/`guangya`/`pikpak`。
+- **回归测试** `go test ./internal/api ./internal/drive` 与 `cd web && npx vitest run tests/query-errors.test.ts tests/pan-login-poll.test.ts`（14 项）通过，覆盖三类网盘登录与状态返回 `qr_code_url`、未知 provider 拒绝，以及 `PAN_UNAUTHORIZED`/`PAN_DIRECTORY_REQUIRED`/`PAN_SOURCE_CHANGED` 触发账号缓存前缀失效且不产生刷新循环。
 
-### `[FLOW-004]` [P1] 后端四条外部抓取链路基础设施完全割裂，`MinNano` 挂起可永久死锁 `getMu`
+### `[FLOW-004]` [P1] [已完成] 后端四条外部抓取链路基础设施完全割裂，`MinNano` 挂起可永久死锁 `getMu`
 - **定位**：`internal/actors/minnano.go:28-38, 93-159`、`internal/actors/avleague.go:88-229`、`internal/javdb/{web.go:40-79, account.go:206-247}`、`internal/javbus/client.go:258-302`、`internal/magnetsearch/client.go:113-145`、`internal/metadata/providers/http.go:58-167`、`internal/catalogue/{service.go:103-108, cache.go:157-173}`
 - **问题**：
   - `MinNano` 独立引入第三套 HTTP 栈（`cloudscraper`），无超时、无限流、无冷却；`minnano.go:124-158` 持 `getMu` 启动不可取消子协程，一旦挂起触发 `ctx.Done()`，泄漏子协程永久霸占 `getMu` 死锁后续全部查找；代理切换未关闭旧客户端。
@@ -685,8 +751,14 @@
   - Body 限长语义漂移（`PoliteClient`/`javdb` 溢出错，而 `javbus`/`magnetsearch`/`minnano`/`actors/images` 用 `LimitReader` 静默截断，图片会落盘损坏文件）；`catalogue/cache.go` `invalidate`/`reset` 未取消在途加载，`catalogue.New` 后期失败漏关 `javdb.Client`；`app.go:137-152` 失败路径漏关已建磁力客户端。
 - **解决方案**：
   - 统一收口为两套底层抓取客户端（`SafeTransport` 普通版 + `ProxiedFingerprintClient` 指纹版），集中提供代理热更新、统一 UA、`MaxBody+1` 防截断、CF 识别与共享冷却；`MinNano` 加显式超时并改 `syncx.ContextLock`（或迁至统一指纹客户端）；`javdb` 全接口走 `waitRequest`；修复 `cache.go` 取消与 `New()` 失败清理。
+- **已完成**
+  - 抓取层统一到 `internal/netx`：外部客户端改用 `netx.Client`（`NewStd`/`NewFingerprint`/`NewProxiedFingerprintClient`），共享代理热更新、统一 UA、限流与 Cloudflare 挑战识别（`IsCloudflareInterstitial`）；响应读取统一走 `netx.ReadBody`，以 `MaxBody+1` 溢出报错替代 `LimitReader` 静默截断；`javdb` 网页与账号接口全部经过 `waitRequest`。
+  - `MinNano` 会话改用 `syncx.ContextLock`，请求带 20 秒超时、`RequestGate` 限流与挑战页识别；超时或取消时 `abandon` 取消旧会话并放弃等待，下次查找重建 scraper，不再出现子协程永久占用 `getMu` 导致死锁；代理变更时取消并替换旧会话。
+  - `metadata/providers/http.go` 接入 `netx.NewStd` 共享限流、拒绝 200 Cloudflare 挑战页且不再发送空 `Cookie`；`AVLeague` 的 `directOnly` 绑定代理地址并在代理变更后重置，`Retry-After` 改用 `domain.ParseRetryAfter` 并封顶 30 秒。
+  - `catalogue/cache.go` 的 `invalidate`/`reset` 取消在途加载；`catalogue.New` 失败时经 `defer` 关闭 `javdb.Client`；`app.go` 失败路径逐个关闭已创建的磁力客户端。
+- **回归测试** `go test ./internal/actors ./internal/javdb ./internal/javbus ./internal/metadata/... ./internal/catalogue ./internal/netx ./internal/library/...` 通过（`internal/magnetsearch` 无测试文件），覆盖 MinNano 超时会话放弃与代理切换、JavDB 限流冷却、provider 挑战页拒绝与省略空 Cookie、AVLeague 代理切换与 Retry-After、响应体溢出与缓存加载取消。
 
-### `[FLOW-005]` [P1] 本地扫描 vs 云盘扫描流程割裂（重建忽略本地、缺 100MB 阈值、本地海报被重裁、本地演员重复建行）
+### `[FLOW-005]` [P1] [已完成] 本地扫描 vs 云盘扫描流程割裂（重建忽略本地、缺 100MB 阈值、本地海报被重裁、本地演员重复建行）
 - **定位**：`internal/library/library.go:220-275`、`internal/library/scan/local.go:88-125, 290-293, 327-365`、`internal/library/scrape/artwork.go:53-61`、`internal/library/scrape/mapping.go:89-95, 121-152`
 - **问题**：
   - `StartRebuild` 调用 `enqueueAllScans(ctx, true)`，但本地源（`library.go:239`）调用的 `startLocalSourceScan(..., false)`（第 4 参为 `incremental`）与 `EnqueueScanMode` 根本未接收 `rebuild` 参数，导致重建指令对本地源完全失效。
@@ -695,40 +767,71 @@
 - **解决方案**：
   - 本地扫描透传 `rebuild`、校验 `MinVideoSize`、仅对媒体文件 `d.Info()` 并周期执行 `Checkpoint`/`ReportScan`、对齐图片扩展名；
   - `RecropPoster` 仅在 `Role == "cover"` 时执行；`SaveMovieMetadata` 宽松解析日期，本地 NFO 演员以规范化姓名作 `source_id` 并批量化写入。
+- **已完成**
+  - `library.go` 的 `enqueueAllScans` 将 `rebuild` 透传给 `startLocalSourceScan`，本地入队参数与任务 payload 均携带 `rebuild`，重建指令对本地源与云盘源一致生效。
+  - `scan/local.go` 仅对 `.strm` 与视频调用 `d.Info()`，普通视频要求 `Size >= domain.MinVideoSize`；遍历与批次均检查 `ctx.Err()`，按 250 文件周期及目录/批次边界回调进度（调用方执行 `ReportScan`/`Checkpoint`）；`findMatchingArtwork` 支持 `.jpg/.jpeg` 与 `.png/.webp`，与 `isImageFile` 对齐。
+  - `scrape/artwork.go` 仅在 `SelectedImage.Role == "cover"` 时调用 `RecropPoster`，本地导入海报不再被重裁为 fanart；`scrape/mapping.go` 的 `parseMetadataReleaseDate` 兼容 `DateOnly`、RFC3339、带时间格式及 `yyyy/mm/dd`、`yyyy.mm.dd`，`normalizeDocumentActors` 为无 ID 的本地 NFO 演员统一生成 `provider=nfo`、`source_id=domain.NormalizeActorName(name)` 并合并同文档重复项，`SaveMovieMetadata` 以单次查询加 `CreateBulk(...).OnConflictColumns(...)` 批量写入演员与标签。
+- **回归测试** `go test ./internal/library/...` 通过，覆盖重建透传本地源、低于 `MinVideoSize` 跳过、`.jpeg/.webp` 侧车匹配、本地导入海报策略变更不重裁、NFO 日期多格式解析及演员去重/批量写入。
 
-### `[FLOW-006]` [P1] 导出、清理与字幕联动闭环断裂（带字幕影片清理残留、删字幕先删文件后删 DB）
-- **定位**：`internal/export/cleanup.go:12-45, 79-112`、`internal/export/media.go:106`、`internal/library/scrape/rename_export.go:19-52`、`internal/subtitle/service.go:254-265`
+### `[FLOW-006]` [P1] [已完成] 导出、清理与字幕联动闭环断裂（带字幕影片清理残留、删字幕先删文件后删 DB）
+- **定位**：`internal/export/cleanup.go`、`internal/export/media.go`、`internal/domain/subtitle/target.go`、`internal/library/scrape/rename_export.go`、`internal/subtitle/service.go`
 - **问题**：
   - `export.RemoveMovieExport` 的 `generatedExportName` 不认识己方导出的 `<stem>.*.srt/ass/ssa/vtt` 字幕，凡含导出字幕的影片删片或改番号重导出时 `allRecognized` 为 `false`，导致封面、字幕与目录全部残留；且 L79-86 对 `poster.jpg`/`fanart.jpg` 调 `hasMiyabiMarker` 先把整张图片读入内存再命中 `default` 丢弃。
   - `export/media.go:106` 删旧 `.strm` 大小写敏感且不校验 `generatedExportName`/`hasMiyabiMarker`；`rename_export.go` 不删已变空的旧目录也不迁移字幕；`subtitle.Delete:254-265` 先删本地与导出文件最后删 DB，若删 DB 失败会留下 404 且阻断重传（409）的孤儿 DB 行并误发 Emby 通知。
 - **解决方案**：
-  - `hasMiyabiMarker` 先按扩展名过滤避免读图片；`generatedExportName` 统一识别导出字幕并在改番号/删片时联动清理/迁移与回收空目录；`media.go:106` 复用安全校验；`subtitle.Delete` 改为先删 DB 再删磁盘文件并仅在成功后发通知。
+  - `hasMiyabiMarker` 先按扩展名过滤避免读图片；在 `internal/domain/subtitle` 统一导出字幕命名匹配并由 `export.GeneratedExportName` 收口导出文件识别；`RemoveMovieExport` 与改番号清理仅删除基于已下载字幕记录确认归属的导出字幕，保留用户本地字幕，并联动回收空目录；扫描与账号删除链路持久化归属字幕文件名以支持重试清理；`media.go` 旧 `.strm` 清理复用命名与 Miyabi 标记校验；`subtitle.Delete` 改为先删 DB，再将磁盘文件清理作为 best-effort，删库成功后通知 Emby。
+- **已完成**
+  - `export/cleanup.go`：`hasMiyabiMarker` 先按扩展名过滤（仅 `.nfo`/`.strm` 读文件）；`GeneratedExportName` 统一识别海报、背景图、NFO、STRM、分片 STRM 与 `subtitle.Target.MatchesName` 命名的字幕；`RemoveMovieExport` 接收由已下载字幕记录生成的 `ownedSubtitles`，仅删除确认归属的导出字幕、保留用户本地字幕，混合目录只清理已验证的 Miyabi 文件，并在目录清空后回收影片目录与上级前缀目录。
+  - `internal/domain/subtitle/target.go` 以 `ExportFileName`/`MatchesName` 统一导出字幕命名规则；`library/scan/reconcile.go` 传入 `ObsoleteSubtitles`/`RemovedSubtitles`，`drive/accounts.go` 传入账号删除归集的字幕文件名；`library/scrape/rename_export.go` 按已下载字幕记录删除改番号前的导出文件并回收空目录，重新导出后由 `SyncExport` 恢复字幕副本；`export/media.go` 旧 `.strm` 清理改为大小写不敏感并校验 `GeneratedExportName` 与 `hasMiyabiMarker`；`subtitle/service.go` 的 `Delete` 先删除 DB 记录，再 best-effort 删除本地与导出文件（失败仅记 warn）。
+- **回归测试** `go test ./internal/export ./internal/domain/subtitle ./internal/subtitle ./internal/library/... ./internal/drive` 通过，覆盖导出字幕整目录清理、未归属字幕保留与混合目录清理、改番号字幕归属清理与空目录回收、旧 `.strm` 校验及删字幕先删库后清文件。
 
-### `[FLOW-007]` [P1] 播放与 STRM 中继链路分裂（缺文件夹/空 `PickCode`/空流校验、`HEAD` 双查库、路径拼装 4 处分散）
+### `[FLOW-007]` [P1] [已完成] 播放与 STRM 中继链路分裂（缺文件夹/空 `PickCode`/空流校验、`HEAD` 双查库、路径拼装 4 处分散）
 - **定位**：`internal/strm/relay.go:35-72, 92-124`、`internal/api/strm.go:34-55`、`internal/api/mpv_link.go:25-30`、`internal/export/export.go:48-55`、`internal/playback/files.go:53-104, 496`
 - **问题**：
   - `playback.openFileRecord` 支持 `IsFolder` 展开、空 `PickCode` 回源 `sess.Info` 与视频校验，而 `strm.Relay` 完全缺失；且 `relay.go:44-47` 当 `DownloadURL` 与 `Streams` 均为空时返回空串无错误，`strmStreamHandler` 发出非法 `302 Location: ""`。
   - `HEAD /api/strm/play/:fileID` 先 `StreamURL` 后 `Probe` 查两次 `File` 表；`/api/strm/play/`、`/api/play-local/`、`?token=` 拼装散落在 `export`、`strm`（服务层越界硬编码 HTTP 路径）、`api`、`playback` 四处。
 - **解决方案**：
   - `strm.Relay` 复用/对齐媒体记录解析并对空流返明确错误；合并 `HEAD` 解析消除二次查库；将 HTTP URL 拼装统一收口回 `api`/`export.STRMPlayPath`。
+- **已完成**
+  - `internal/drive/playable.go` 新增 `OpenPlayable`：展开影片文件夹占位符（`ResolveFolder`）、空 `PickCode` 回源 `sess.Info` 并校验非目录/视频类型/`WithinSource` 源边界，缺失播放句柄与 `ResolveMedia` 一致返回 `KindNotFound`；`playback.openFileRecord` 改为复用它，`strm.Relay.Resolve` 也走同一解析，`OpenFileSource` 的 `ErrSourceChanged` 与播放一致映射为 404 提示。
+  - `internal/strm/relay.go` 改为 `Resolve(ctx, fileID, userAgent) (Stream, error)` 一次查询解析索引记录并返回绑定账号的 `Stream`（`URL()` 与 `Probe`），`HEAD` 不再二次查 `File` 表；`streamAddress` 优先直链、其次跳过空 URL 后选最佳转码流，均为空时返回 `KindUpstream`「未能获取到可播放的视频流」，`api` 不再发出空 `Location` 302。
+  - 新增 `internal/mediapath` 统一 `/api/strm/play/`、`/api/play-local/`、`/api/subtitle-file/` 路径、gin 路由模式与 `WithToken`；`export.STRMPlayPath` 复用其常量，`STRMContent`、`playback` 本地源、`api` 路由与 MPV 链接统一引用；`MPVTargets` 的 URL 拼装移回 `api/mpv_link.go`，`strm` 不再感知 HTTP 路径，移除重复的 `tokenURL`/`withToken`。
+- **回归测试** `go build ./...`、`go test ./internal/mediapath ./internal/drive ./internal/strm ./internal/playback ./internal/api ./internal/export ./internal/app` 通过，覆盖 `OpenPlayable` 空 `PickCode` 回源/缺失句柄 404 与源边界/视频校验、文件夹占位符展开、空流拒绝（502 且无 `Location`）与混有空 URL 的流选择、`HEAD` 单次解析（`Probe` 不依赖数据库）、`Resolve` 缓存与授权/挂载变化、MPV 本地/直链/中继/失败回退 URL 与 token 编码。`internal/strm/cache_test.go` 与 `internal/strm/relay_test.go` 适配新 `Resolve` 入口。
+- **遗留风险** 固定 `.strm` URL 若直接指向文件夹占位符 `FileID`，首次解析时 `ResolveFolder` 会替换占位行，后续同一 URL 无法再按原 ID 解析（404）；本次按播放链路对齐复用占位展开，未改动占位持久化模型。
 
-### `[FLOW-008]` [P1] 任务重试、限流退避与全栈缓存刷新闭环失真
+### `[FLOW-008]` [P1] [已完成] 任务重试、限流退避与全栈缓存刷新闭环失真
 - **定位**：`internal/library/retry.go:17, 47, 54-64`、`internal/domain/retry.go:67-84`、`internal/library/scan/persist.go:173-201`、`internal/library/scrape/scrape.go:278-298`、`internal/library/library.go:330-336`、`internal/library/local.go:104`、`internal/tasks/queue.go:129-136, 176-180`、`web/src/features/tasks/task-events.tsx:59-80, 158, 230-240`、`web/src/api/query-refresh.ts:15-40`
 - **问题**：
   - **后端**：`RetryTask:57` 展开 `reused_tasks` 使用事务前陈旧 payload 且漏重置失败子任务对应 `Movie.ScrapeStatus = pending`；`domain.RetryDelay:75-76` 遇 `KindRateLimited` 立即返回 `0, true` 短路丢失 `RetryAfter`；`scan/persist` 用 `if/else if` 处理位掩码吞掉 `ChangeOffline`，而 `scrape/library.Finished` 每次普通刮削又无条件返 `ChangeOffline`（触发前端 2,000 次无效刷新）；本地扫描双次递增 `Library` 版本；`tasks/queue` 未走 `domain.PublicMessage` 落库暴露底层原始错误。
   - **前端**：`task-events.tsx:77` 仅在 2000ms 内发生**第二次** `library` 变更时才置 `actorRefreshPending = true`，**单部影片刮削或单个离线入库永不刷新 `actorKeys.all`**（cleanup 也漏处理）；L158 `JSON.parse` 缺 `try/catch`；`refreshQueries` 按精确 `hashKey` 排队但 `cancelQueries` 按前缀取消，导致 `libraryKeys.all` 与 `libraryKeys.detail(id)` 并发互相取消。
 - **解决方案**：
   - `RetryTask` 改用 `current.Payload` 并重置 `ScrapeStatus`；`RetryDelay` 保留 `RetryWait()`/`RetryAfter`；按位掩码发布事件且仅 `OfflineTaskID != 0` 触发 `ChangeOffline`；`tasks/queue` 统一走 `domain.PublicMessage`；前端首次 `library` 变更即标记 `actorRefreshPending`、补 `JSON.parse` 异常捕获并处理 `refreshQueries` 前缀互斥。
+- **已完成**
+  - `tasks.Bus` 新增 `NotifyChange(Change)` 按位发布；`scan/persist.go` 同时按 `ChangeLibrary|ChangeOffline` 组合位，`notifyAfterCommit` 改为一次发布整组修订。`library.Finished` 对本地扫描返回 0（`scanLocal` 的 `defer` 统一发布一次，消除 Library 双递增），云端扫描仅 `OfflineTaskID != 0` 返回 `ChangeOffline`。
+  - `scrape.MetadataPayload` 与 `scan.ScrapeJob` 增加并透传 `OfflineTaskID`（`reconcile`/`local` 构造与 `NewScrapeTask`），`scrape.Finished` 先解码 payload，成功时仅离线刮削返回 `ChangeOffline`，失败时离线刮削返回 `ChangeLibrary|ChangeOffline`、普通刮削返回 `ChangeLibrary`。
+  - `RetryTask` 事务内基于 `current.Payload` 查询失败子任务，解析并去重 `movie_id`，按 500 条分批把子任务重置为 queued，并仅将 `ScrapeStatus = failed` 的影片改回 `pending`，避免大批量重试触发 SQLite 绑定变量上限。
+  - `domain.RetryDelay` 对 `KindRateLimited` 通过 `errors.As` 提取 `RetryWait()`/`RetryAfter`，无等待提示时保持 `0, true` 回退。
+  - `tasks.Queue` 的 `Finish`/`Fail` 错误摘要改由可注入的 `errorMessage` 生成；`app.newTaskService` 注入 `domain.PublicMessage`（遵守 `tasks` 不依赖 `domain` 的分层约束），默认对无 `PublicMessage` 的错误返回「内部服务错误」，不再落库原始 `Error()`。前端 `actorRefreshPending` 首次变更置位与 cleanup 处理在本次修复基线中已存在（`6d7bc6cd`/`f0cf049f`），问题描述中该子项已不成立，本次核对保留。
+  - 前端 `task-events.tsx` 的 `changes` 事件改为校验后的 `parseTaskChanges`，语法错误、非对象或字段类型不符均触发 `restartConnection()` 重连并以完整快照恢复；`query-refresh.ts` 在 `Refresh` 中保存原始 `queryKey`，按 TanStack partial-match 语义对前缀、嵌套数组前缀及对象约束做兼容性判断（`filterCompatible`/`keysOverlap`）并串行执行可能命中同一缓存的重叠范围，非重叠 key 保持并行，同键合并与取消语义不变。
+- **回归测试** `go build ./...`、`go vet ./internal/tasks ./internal/domain ./internal/library/... ./internal/app`、`go test -count=1 ./internal/api ./internal/playback ./internal/tasks ./internal/domain ./internal/library/... ./internal/offline ./internal/app`、`cd web && npm test && npm run typecheck && npm run lint`（53 个测试文件 / 302 项）全部通过；新增覆盖组合位修订与真实扫描批次路径、离线刮削成功/失败事件归属、本地扫描单次 Library 修订、大批量失败子任务分批重试、失败影片状态重置、限流等待保留、未分类错误公共文案与应用装配注入、畸形/非对象 SSE 重连及父子/对象/嵌套数组 key 刷新互斥。
+- **遗留风险** `OfflineTaskID` 依赖任务创建时透传，旧版本已入队或缺失该字段的刮削按普通任务处理；离线扫描通过 `reused_tasks` 复用其他扫描创建的刮削任务时，被复用任务完成不会单独推 Offline 修订，离线扫描自身完成仍会发布一次。
 
-### `[FLOW-009]` [P1] 订阅巡检与回填状态机异常推进（部分失败推迟 24h 并提前解锁 Backfill）
+### `[FLOW-009]` [P1] [已完成] 订阅巡检与回填状态机异常推进（部分失败推迟 24h 并提前解锁 Backfill）
 - **定位**：`internal/monitor/check.go:217-234, 305-312`、`internal/monitor/backfill.go:68-76, 116`
 - **问题**：
   - `checkActor` 新作品写入发生部分失败时，仍执行 `SetNextCheckAt(nextDaily).AddChecks(1).ClearError()`：重试被推迟 24 小时、前端看不到报错，且首次检查尚未建立 `cursor` 却因 `Checks > 0` 提前解锁了本应延后的 `Backfill`；L231/311 错误日志打印演员订阅为空的 `record.Code`。
   - `backfillJavdb:68-76` 对 `len(movies) == 0 && hasMore` 无页数上限保护；`recordBackfillPage` 失败仅 `touchBackfill` 无退避，单待回填演员或全员失败时每分钟热循环重打同一失败页。
 - **解决方案**：
   - `len(spawnErrors) > 0` 时改走 `deferCheck`（1 小时重试、记录错误、不推进 `Checks` 与 `cursor`），日志改用 `record.Title`/`TargetID`；`backfillJavdb` 补最大页数上限（如 200）与失败冷却时间。
+- **已完成**
+  - `checkActor` 在 `len(spawnErrors) > 0` 时不再执行每日推进，改走 `deferCheck`（1 小时重试、写入公开错误、保留 `Checks` 与 `Cursor`、不 `ClearError`）；首次检查部分失败仍为 `Checks == 0`，`nextBackfill` 的 `ChecksGT(0)` 继续锁住 Backfill。全部成功后才 `AddChecks(1)`、`ClearError` 并写入 `cursor`；已成功写入的作品保留，重试由 `addMovie` 去重。
+  - 新增 `subscriptionLabel`（`Title` → `Code` → `TargetID`），替换 `deferCheck`、部分失败错误以及 Backfill 错误/告警中的空 `record.Code`/`record.Title`，错误与日志统一显示演员名称。
+  - `backfillJavdb` 增加 `maxJavdbBackfillPages = 200` 页数上限，超过后不请求上游，在状态/来源/页码守卫下直接标记 `javdb_backfill_done` 且页码保持在上限内，同时清理冷却；进度继承分支失败同样进入冷却、成功清除残留冷却。
+  - `Subscription` 新增可空字段 `backfill_retry_at`（`go generate ./internal/ent` 重新生成，`Schema.Create` 启动自动迁移）；抓取失败、读取设置失败与事务失败统一走 `deferBackfill`（刷新 `updated_at` 轮换并写入 `now + 30m` 冷却）；`nextBackfill` 过滤 `BackfillRetryAtIsNil || LTE(now)`；`recordBackfillPage` 成功更新时在同一事务内 `ClearBackfillRetryAt`。
+- **回归测试** `go build ./...`、`go vet ./internal/monitor`、`go test -count=1 ./internal/monitor ./internal/app ./internal/database` 全部通过；在 `TestActorSubscriptionRetriesFailedWorks` / `TestFirstActorCheckRetriesFailedWorks` 补充部分失败按小时重试、`Checks` 不递增、`Error` 落库、错误带演员标题以及首次失败不触发 Backfill 的断言；`TestBackfillStopsAtJavdbPageLimit` 覆盖第 200 页仍被抓取、超限不请求且页码不越界并清冷却；`TestBackfillFailureCooldownSkipsFailedActor` / `TestBackfillFanzaFailureEntersCooldown` 与 `TestBackfillPageRollsBackAndRetriesWithoutDuplicates` 覆盖 JavDB/FANZA 抓取失败及页事务失败的冷却、时长约 30 分钟、冷却期内跳过与成功清空。
+- **遗留风险** 回填冷却为固定 30 分钟，不区分错误类型也不指数退避；旧库新增列为 NULL，由 `Schema.Create` 自动补列；达到 JavDB 页数上限的演员标记完成后不再自动继续回填剩余页；巡检事务或订阅设置读取失败仍直接返回错误并按调度周期重试，未纳入 1 小时推迟分支。
 
-### `[FLOW-010]` [P1] Emby 通知重试、存储源校验、缓存维护与 Windows 托盘存在耦合阻断与死锁
+### `[FLOW-010]` [P1] [已完成] Emby 通知重试、存储源校验、缓存维护与 Windows 托盘存在耦合阻断与死锁
 - **定位**：`internal/emby/notifications.go:75-81, 158-160, 191-209`、`internal/api/movie.go:253-262`、`internal/source/source.go:87-132, 227-250`、`internal/maintenance/service.go:294-308, 354-376`、`internal/tray/tray_windows.go:63-103`
 - **问题**：
   - `emby.RetryPending:76` 无条件 `AddRevision(1)`，与在途 `flushNotifications` 冲突致 `finishNotifications`（`RevisionEQ`）删不掉记录而重复投递；积压超 50 条失败时 L158 仍 `defer s.wake()` 绕过退避；`api/movie.go:255` 中 `RetryPending` 报错直接阻断 `POST /api/library/scan`。
@@ -738,8 +841,15 @@
 - **解决方案**：
   - `RetryPending` 仅更新 `NextAttemptAt` 不增 `Revision`，`flushNotifications` 仅 `err == nil` 满页才 `wake()`，`libraryScanHandler` 对其失败仅记告警；
   - `source.validate` 仅对启用本地源校验路径并去重云盘 `account_id`；`RefreshInfo` 同步清 `retainedAt`，`ClearCache` 提前解锁；`tray_windows` 用原子标志守卫 `serve` 是否启动。
+- **已完成**
+  - `emby.RetryPending` 仅 `SetNextAttemptAt(now)` 不再 `AddRevision(1)`，在途请求仍能按原 `Revision` 删除成功行或写回失败退避；`flushNotifications` 以 `fullPage` 标记满页，仅在发送成功且过期行清理/结果落库无失败时 `wake()` 继续排空；`libraryScanHandler` 对 `RetryPending` 失败只记 `slog.WarnContext` 并继续 `StartScan`。
+  - `source.Replace` 校验前先 `normalizeSource`（trim `ID`/`Name`/`path`/`account_id` 并克隆 `Config`），`validate` 对停用本地源跳过路径与 `os.Stat` 校验，启用本地源保持原有校验；启用的云盘源按 `kind|account_id` 去重，停用源与跨 provider 同账号继续允许。
+  - `maintenance.RefreshInfo` 在同一把锁内清空 `retained`/`retainedAt`、推进 `retainedGeneration`/`statsGeneration` 并清空 `statsAt`；引用扫描带代际校验（失效期间完成的旧扫描丢弃重试），统计写回同时校验引用与清理代际；`ClearCache` 把引用收集、`Prune` 与快照发布收进 `pruneArtwork`，持锁发布 `storeRetained` 后立即通过 `defer UnlockArtwork` 释放，后续只读统计不再持锁。
+  - `tray.Run` 用互斥锁保护的 `closed`/`serveStarted` 同步 `onReady` 与主线程：`ctx` 已取消时直接返回；取消监听移入 `onReady`，避免初始化前调用 `systray.Quit` panic；`onReady` 在 `closed`/`ctx` 检查通过后才启动 `serve` 并在锁内记录，`Run` 返回后晚到的 `onReady` 不会启动 `serve`，若未启动则直接返回 `nil`。
+- **回归测试** `go build ./...`、`go vet ./internal/emby ./internal/api ./internal/source ./internal/maintenance ./internal/tray`、`go test -count=1 ./internal/emby ./internal/api ./internal/source ./internal/maintenance ./internal/tray` 全部通过；更新 `TestNotificationTransactionsAndConcurrentUpdates` 区分手动重试成功不重复投递与失败保留退避，新增 `TestRetryPendingKeepsRevisionAndBypassesBackoff`、`TestFailedFullPageDefersWithoutWakingWorker`、`TestManualScanProceedsWhenRetryPendingFails`、`TestReplaceAllowsDisabledOfflineLocalSourceAndTrims`、`TestReplaceRejectsDuplicateEnabledCloudAccount`、`TestRefreshInfoRecomputesArtworkReferences`；托盘无自动化测试文件，以 Windows 构建通过验证。
+- **遗留风险** 托盘退出/早退路径依赖 systray `onReady` 原生时序，未做自动化测试；云盘账号去重仅覆盖启用源，停用重复源仍可继续保存；`ClearCache` 引用查询失败时也会使统计缓存失效（仅多一次重算）。
 
-### `[FLOW-011]` [P1] 前端鉴权门禁与异常页恢复闭环不完整
+### `[FLOW-011]` [P1] [已完成] 前端鉴权门禁与异常页恢复闭环不完整
 - **定位**：`web/src/routes/__root.tsx:11-28`、`web/src/routes/{index,discover,movies,history,actors.index,actors.$key}.tsx`、`web/src/features/access-gate/access-gate.tsx:11-31`、`web/src/api/auth.ts:31-42`、`web/src/api/client.ts:119` vs `web/src/features/tasks/task-events.tsx:112`、`web/src/router.tsx:8-18`、`web/src/lib/search-schema.ts:3-10`
 - **问题**：
   - `AccessGate` 位于组件层而非路由 `beforeLoad`，未登录访问时子路由 `loader`（`/history` 甚至 `await ensureQueryData`）提前触发受保护 API 批量 401，连环触发 `miyabi:unauthorized` 重复请求 `/api/auth/config`。
@@ -747,8 +857,16 @@
   - `router.tsx` 缺失 `defaultNotFoundComponent`（未知路径露出英文 `"Not Found"`），`defaultErrorComponent` 无重试/返回首页按钮；叠加 `parseSearchPage` 对非法 `?page=` 抛错，用户陷入无法恢复页面。
 - **解决方案**：
   - 将鉴权拦截提升至 `__root.tsx` `beforeLoad`；失效时即刻置 `authenticated: false` 并清理业务缓存；统一 401 判定条件；补全中文 404 组件与可恢复错误页，`parseSearchPage` 对非法页码优雅回退 `undefined`。
+- **已完成**
+  - `api/auth.ts` 抽出 `accessGateConfigOptions` 与 `isAccessGateGranted`；`__root.tsx` 在 `beforeLoad` 中先 `ensureQueryData` 鉴权配置，未授权访问非登录路径时在子路由 loader 之前重定向到 `/login?redirect=...`；新增 `/login` 路由与 `lib/redirect.ts` 的 `safeRedirectTarget`/`isLoginPath`，拒绝协议相对、反斜杠、登录页自循环及经点段规范化产生的 `//` 路径，已授权访问登录页回跳安全站内目标，并重新生成 `routeTree.gen.ts`。
+  - `api/client.ts` 导出 `isUnauthorizedResponse(status, code)` 统一严格 401 判定，`request()` 与 `task-events.tsx` 探测共用；缺失 `code` 的 401 不再触发登出。
+  - `expireAccessSession` 监听 `miyabi:unauthorized` 时立即把 auth 配置写为未认证，取消在途 auth 查询并取消、移除全部非 auth 查询；登录成功同样取消旧配置请求、清理残留业务查询后再写入已认证，旧响应无法覆盖会话状态。
+  - 新增 `components/route-fallbacks.tsx` 并接入 `router.tsx`：中文 404 页与带「重试」（`reset()` + `router.invalidate()`）和「返回首页」的错误页。
+  - 核对 `parseSearchPage` 当前实现已对非法页码返回 `undefined` 且 `search-schema.test.ts` 已覆盖，无需额外修改。
+- **回归测试** `npm run typecheck`、`npm run lint`、`npm test`（55 个测试文件 / 313 项）全部通过；新增 `web/tests/auth-routing.test.tsx` 覆盖锁定导航仅请求 `/api/auth/config` 并重定向、登录回跳与外部 redirect 拒绝、点段规范化安全校验；新增 `web/tests/route-fallbacks.test.tsx` 覆盖中文 404/错误页文案与操作按钮；`access-gate.test.tsx` 增加失效立即锁屏并清理业务查询、登录清理残留、旧配置响应不能重新解锁；`task-events.test.tsx` 更新缺失 `code` 的 401 不登出；`client.test.ts` 增加 `/api/auth/` 401 不广播。
+- **遗留风险** 运行中会话失效由 `AccessGate` 原地切到锁屏且保留当前 URL（刷新后才进入 `/login?redirect=`，重登后可直接留在原页面）；`LoginRoute` 登录成功后的 effect 导航与兜底页按钮点击未在 node 测试环境中做真实点击覆盖。
 
-### `[FLOW-012]` [P1] 网盘扫码登录 -> 选目录 -> 挂载 -> 扫库全链路反馈与状态断裂
+### `[FLOW-012]` [P1] [已完成] 网盘扫码登录 -> 选目录 -> 挂载 -> 扫库全链路反馈与状态断裂
 - **定位**：`web/src/features/settings/qr-login-dialog.tsx:33, 71-99, 119, 161-175`、`web/src/features/settings/pan-directory-dialog.tsx:40-45, 118`、`web/src/features/sources/sources-section.tsx:294-346`、`internal/pikpak/client.go:927-975`、`internal/drive/account_session.go:221-229`
 - **问题**：
   - `qr-login-dialog.tsx:33` 115 设 `deferAuthorized: false` 导致登录瞬间切走组件截断退场动画，且 L79/84 重复失效缓存；后端若返回 `authorized` 但缺 `account_id`，弹窗静默关闭无任何报错；L119 传内联 `onRetry` 进入 `useEffect` 依赖引起反复触发。
@@ -756,6 +874,14 @@
   - 后端层面：`PikPak` 挂载根目录 `"0"` 时离线任务 `ParentID` 为 `""`/My Pack，而 `account_session.go:221-229` 只给 `ProviderGuangya` 做了空 `DirectoryID` 补填，导致 PikPak 根目录挂载后离线校验误报目录冲突。
 - **解决方案**：
   - 统一三网盘 `deferAuthorized: true`、去除重复失效、对空 `account_id` 显式报错、稳定 `onRetry` 引用；补齐卡片 Tooltip、退登确认框、状态错误重试与挂载成功（带扫库快捷入口）提示；后端统一 PikPak 根目录 `"" <-> "0"` 映射并仅在远端 `DirectoryID` 非空且不符时报错。
+- **已完成**
+  - 三个网盘统一延迟消费授权结果：移除 `deferAuthorized` 分支，`Dialog` 始终监听 `onOpenChangeComplete`，只在退场动画结束后调用 `onAuthorized`；登录完成仅调用一次 `refreshPanAccounts`，去掉登录时多余的 library/offline/movie-state 刷新与关闭弹窗时的无条件失效；`onRetry` 通过稳定的 `beginLogin` 引用生成 `useCallback`，过期自动刷新 effect 改用 `useEffectEvent` 并移除 `onRetry` 依赖。
+  - 授权缺失或空白 `account_id` 时不再关闭弹窗：展示错误文案与「重新获取二维码」，不触发 `onAuthorized`；后端 `acceptLogin` 对 `account_id` 做 trim，空值时不落库、不写入空账号并以空 `AccountID` 的 `authorized` 状态结束会话，后端返回错误或缺失 ID 时前端均有明确反馈。
+  - `PanSourceCard` 为编辑、登录、退出、修改目录图标补齐 `Tooltip`/aria-label；退登改为 `ConfirmDialog` 二次确认并展示 pending Spinner；`status.isError` 单独展示可重试的 `InlineError`，不再清空绑定，只有查询成功但缺少 profile 才提供「重新绑定」。
+  - 目录挂载成功弹出 toast（展示挂载路径并提供「查看扫描」action，跳转 `/settings/data`），与后端挂载事件自动 `EnqueueFreshScan` 的扫描流程衔接。
+  - PikPak 客户端 `AddOffline` 通过 `normalizeParentID` 将 `""`/`"0"`/`"root"` 统一为 My Pack 根，`OfflineTasks` 通过 `offlineDirectoryID` 将根任务父目录归一为挂载根 `"0"`；离线归属校验统一使用 `directoryMatches`，远端 `DirectoryID` 为空时视为未知、仅非空且不一致时拒绝。
+- **回归测试** `go build ./...`、`go vet ./internal/drive ./internal/offline ./internal/pikpak`、`go test -count=1 ./internal/drive ./internal/offline ./internal/pikpak`、`npm run typecheck`、`npm run lint`、`npm test`（58 个测试文件 / 320 项）全部通过；新增 `internal/pikpak/client_test.go` 根目录请求/响应归一测试、`internal/drive/login_test.go` 空/带空白 `account_id` 用例、`internal/offline/recovery_test.go` 远端空目录复用与 `directoryMatches` 测试、`web/tests/qr-login-dialog.test.tsx` 缺账号错误提示测试、`web/tests/sources-pan-card.test.tsx` 重试/重绑/工具提示测试、`web/tests/pan-directory-dialog.test.tsx` 挂载成功 toast 与跳转测试。
+- **遗留风险** 前端 effect 驱动的行为（退场后 `onAuthorized`、过期自动刷新、退登确认框的点击与 pending 状态）未在无 DOM 的 node 测试环境中做真实交互覆盖；Base UI 嵌套 `TooltipTrigger`/`DialogTrigger` 已由类型与结构测试覆盖但真实浏览器交互仍需人工确认。
 
 ### `[FLOW-013]` [P1] [已完成] 播放器进度保存、字幕预览、磁力离线与详情弹窗的并发与生命周期收口
 - **定位**：`web/src/features/library/{player-dialog,subtitle-dialog}.tsx`、`web/src/features/library/playback-progress.ts`、`web/src/features/movie-detail/{magnets,dialog,content}.tsx`、`web/src/api/{play,subtitles,keys}.ts`、`internal/playback/{files,history,service}.go`、`internal/api/playback.go`、`internal/domain/playback.go`、`internal/ent/schema/watch_history.go`、`internal/subtitle/service.go`。
@@ -771,3 +897,16 @@
   - **详情生命周期与契约**：一份目标栈派生当前影片，推荐点击入栈、同目标不重复入栈、返回按钮出栈；关闭退场完成后清空，实时打开状态保护快速重开，并保留播放器打开时的关闭拦截。媒体库磁力等待详情解析出的非空 code，发现详情沿用 JavDB ID 解析提示；查询、离线状态和提交共享同一 code。浏览记录独立检查非空 id。
 - **升级兼容**：新字段由现有 `Schema.Create` 启动迁移补充，默认空代次/零序号；原进度和偏好不变。无版本请求可继续写尚未版本化的记录；记录开始使用版本后，无版本旧请求按过期请求忽略，已打开的旧前端需刷新以使用新协议。无需新增依赖。
 - **回归覆盖**：`web/tests/{play-progress,playback-progress-queue}.test.ts`、`web/tests/{player-progress-lifecycle,subtitle-preview,movie-magnets-actions,movie-detail-content,movie-detail-dialog}.test.tsx`、`internal/playback/history_test.go`、`internal/api/playback_test.go`、`internal/subtitle/service_test.go`。覆盖保存等待与合并、延迟恢复及媒体卸载、关窗实际写入后刷新徽章、卸载绕行、晚到/重复/旧代次拒写、向后拖动、预览取消、列表同步互斥与失败解锁、切换通知、无 catalogue ID 的磁力契约、返回栈及关闭重开竞态。
+
+## 八、功能扩展记录
+
+### `[FEAT-001]` [P1] [已完成] 同时支持 Emby 与 Jellyfin 媒体服务器
+- **定位**：`internal/emby/{config,client,service,notifications,targets}.go`、`internal/api/{emby,router,movie}.go`、`internal/app/app.go`、`internal/ent/schema/embynotification.go`、`internal/database/sqlite.go`、`web/src/api/{emby,keys}.ts`、`web/src/features/settings/{emby-section,storage-section}.tsx`、`web/src/routes/settings.outputs.tsx`、`README.md`、`README_CN.md`。
+- **实现**：
+  - Jellyfin 使用独立配置键 `jellyfin.config`，新增 `/api/settings/jellyfin`、`/api/settings/jellyfin/test` 路由与前端 Jellyfin 设置卡片；Emby 原 `emby.config`、`/api/settings/emby`、输出目标页原有交互保持兼容。
+  - 客户端按服务器类型选择认证头：Emby 继续使用 `X-Emby-Token`，Jellyfin 使用 `Authorization: MediaBrowser Token="..."`（本地 Jellyfin 12.4.0 实测原 `X-Emby-Token` 返回 401）；`/System/Info`、`/Library/Media/Updated`、`/Persons`、`/Items/{id}/Images` 与 Base64 头像上传请求体两边兼容复用。
+  - 通知表 `emby_notifications` 新增 `target` 列（默认 `emby`），唯一约束改为 `(target, path)`；启动时在 ent schema 迁移后删除旧索引 `emby_notifications_path_key`，旧待发记录自动归属 Emby。双目标由 `emby.Targets` 在同一事务内分别入队、各自 worker 独立投递与退避，`RetryPending` 与队列查询按目标过滤，一个服务器失败不阻塞另一个。
+  - App 装配两个 Service 并共用导出目录与 PublicURL；目标更新时同步另一方 `LocalDir`；演员头像同步按目标独立实例/缓存，错误与日志文案按服务器类型输出。前端将 Emby 表单泛化为媒体服务器卡片并新增 Jellyfin 卡片，导出目录分类文案调整为 Emby / Jellyfin 共用。
+  - **真实实例核验**：Jellyfin 12.4.0 `/Persons` 返回 66 名演员、`/Items/{id}/Images` 结构与现有解析一致（无 `PrimaryImageTag` 时使用 `ImageTags`）；OpenAPI 头像上传写二进制但运行期仍要求 Base64 请求体（二进制返回 500），现有 Base64 实现返回 204；`RequiresElevation` 由管理员 API Key 满足；NFO 中相对 `poster.jpg` / `fanart.jpg` 触发 `MovieNfoProvider` 报错但本地图片扫描仍接管（27/27 部影片有 Primary 与 Backdrop），保持导出格式不变。
+- **回归测试**：`go build ./...`、`go vet ./internal/emby ./internal/api ./internal/app ./internal/database`、`go test -count=1 ./internal/...`（全部通过）、`npm run typecheck`、`npm run lint`、`npm test`（59 个测试文件 / 327 项通过）。新增 `TestJellyfinClientUsesAuthorizationHeader`、`TestTargetsFanOutNotificationsPerServer`、`TestTargetsNotificationFailureIsIsolated`、`TestTargetsKeepLocalDirInSyncAndSettingsSeparate`、`TestJellyfinEndpointsUseJellyfinTarget`、`TestOpenMigratesLegacyNotificationTarget`，并补充前端 Jellyfin 配置缓存/表单渲染测试。
+- **遗留风险**：未在本机真实 Jellyfin 上执行完整 Miyabi 进程的扫描通知与演员头像同步端到端联调（已完成 HTTP 接口与头像上传/删除探测及单元模拟）；Jellyfin 头像上传需要管理员权限的 API Key；NFO 相对图片路径报错为已知无害日志噪音；旧 SQLite 库启动时自动补列并移除旧索引，升级前建议备份 `data/miyabi.db`。

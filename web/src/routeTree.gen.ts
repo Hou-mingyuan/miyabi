@@ -12,6 +12,7 @@ import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
 import { Route as DiscoverRouteImport } from './routes/discover'
 import { Route as HistoryRouteImport } from './routes/history'
+import { Route as LoginRouteImport } from './routes/login'
 import { Route as MoviesRouteImport } from './routes/movies'
 import { Route as SearchRouteImport } from './routes/search'
 import { Route as SettingsRouteImport } from './routes/settings'
@@ -20,6 +21,7 @@ import { Route as ActorsIndexRouteImport } from './routes/actors.index'
 import { Route as ActorsKeyRouteImport } from './routes/actors.$key'
 import { Route as SettingsIndexRouteImport } from './routes/settings.index'
 import { Route as SettingsDataRouteImport } from './routes/settings.data'
+import { Route as SettingsDiagnosticsRouteImport } from './routes/settings.diagnostics'
 import { Route as SettingsDownloadRouteImport } from './routes/settings.download'
 import { Route as SettingsJavdbRouteImport } from './routes/settings.javdb'
 import { Route as SettingsMetadataRouteImport } from './routes/settings.metadata'
@@ -40,6 +42,11 @@ const DiscoverRoute = DiscoverRouteImport.update({
 const HistoryRoute = HistoryRouteImport.update({
   id: '/history',
   path: '/history',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const LoginRoute = LoginRouteImport.update({
+  id: '/login',
+  path: '/login',
   getParentRoute: () => rootRouteImport,
 } as any)
 const MoviesRoute = MoviesRouteImport.update({
@@ -82,6 +89,11 @@ const SettingsDataRoute = SettingsDataRouteImport.update({
   path: '/data',
   getParentRoute: () => SettingsRoute,
 } as any)
+const SettingsDiagnosticsRoute = SettingsDiagnosticsRouteImport.update({
+  id: '/diagnostics',
+  path: '/diagnostics',
+  getParentRoute: () => SettingsRoute,
+} as any)
 const SettingsDownloadRoute = SettingsDownloadRouteImport.update({
   id: '/download',
   path: '/download',
@@ -117,12 +129,14 @@ export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
   '/discover': typeof DiscoverRoute
   '/history': typeof HistoryRoute
+  '/login': typeof LoginRoute
   '/movies': typeof MoviesRoute
   '/search': typeof SearchRoute
   '/settings': typeof SettingsRouteWithChildren
   '/subscriptions': typeof SubscriptionsRoute
   '/actors/$key': typeof ActorsKeyRoute
   '/settings/data': typeof SettingsDataRoute
+  '/settings/diagnostics': typeof SettingsDiagnosticsRoute
   '/settings/download': typeof SettingsDownloadRoute
   '/settings/javdb': typeof SettingsJavdbRoute
   '/settings/metadata': typeof SettingsMetadataRoute
@@ -136,11 +150,13 @@ export interface FileRoutesByTo {
   '/': typeof IndexRoute
   '/discover': typeof DiscoverRoute
   '/history': typeof HistoryRoute
+  '/login': typeof LoginRoute
   '/movies': typeof MoviesRoute
   '/search': typeof SearchRoute
   '/subscriptions': typeof SubscriptionsRoute
   '/actors/$key': typeof ActorsKeyRoute
   '/settings/data': typeof SettingsDataRoute
+  '/settings/diagnostics': typeof SettingsDiagnosticsRoute
   '/settings/download': typeof SettingsDownloadRoute
   '/settings/javdb': typeof SettingsJavdbRoute
   '/settings/metadata': typeof SettingsMetadataRoute
@@ -155,12 +171,14 @@ export interface FileRoutesById {
   '/': typeof IndexRoute
   '/discover': typeof DiscoverRoute
   '/history': typeof HistoryRoute
+  '/login': typeof LoginRoute
   '/movies': typeof MoviesRoute
   '/search': typeof SearchRoute
   '/settings': typeof SettingsRouteWithChildren
   '/subscriptions': typeof SubscriptionsRoute
   '/actors/$key': typeof ActorsKeyRoute
   '/settings/data': typeof SettingsDataRoute
+  '/settings/diagnostics': typeof SettingsDiagnosticsRoute
   '/settings/download': typeof SettingsDownloadRoute
   '/settings/javdb': typeof SettingsJavdbRoute
   '/settings/metadata': typeof SettingsMetadataRoute
@@ -176,12 +194,14 @@ export interface FileRouteTypes {
     | '/'
     | '/discover'
     | '/history'
+    | '/login'
     | '/movies'
     | '/search'
     | '/settings'
     | '/subscriptions'
     | '/actors/$key'
     | '/settings/data'
+    | '/settings/diagnostics'
     | '/settings/download'
     | '/settings/javdb'
     | '/settings/metadata'
@@ -195,11 +215,13 @@ export interface FileRouteTypes {
     | '/'
     | '/discover'
     | '/history'
+    | '/login'
     | '/movies'
     | '/search'
     | '/subscriptions'
     | '/actors/$key'
     | '/settings/data'
+    | '/settings/diagnostics'
     | '/settings/download'
     | '/settings/javdb'
     | '/settings/metadata'
@@ -213,12 +235,14 @@ export interface FileRouteTypes {
     | '/'
     | '/discover'
     | '/history'
+    | '/login'
     | '/movies'
     | '/search'
     | '/settings'
     | '/subscriptions'
     | '/actors/$key'
     | '/settings/data'
+    | '/settings/diagnostics'
     | '/settings/download'
     | '/settings/javdb'
     | '/settings/metadata'
@@ -233,6 +257,7 @@ export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
   DiscoverRoute: typeof DiscoverRoute
   HistoryRoute: typeof HistoryRoute
+  LoginRoute: typeof LoginRoute
   MoviesRoute: typeof MoviesRoute
   SearchRoute: typeof SearchRoute
   SettingsRoute: typeof SettingsRouteWithChildren
@@ -262,6 +287,13 @@ declare module '@tanstack/react-router' {
       path: '/history'
       fullPath: '/history'
       preLoaderRoute: typeof HistoryRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/login': {
+      id: '/login'
+      path: '/login'
+      fullPath: '/login'
+      preLoaderRoute: typeof LoginRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/movies': {
@@ -320,6 +352,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof SettingsDataRouteImport
       parentRoute: typeof SettingsRoute
     }
+    '/settings/diagnostics': {
+      id: '/settings/diagnostics'
+      path: '/diagnostics'
+      fullPath: '/settings/diagnostics'
+      preLoaderRoute: typeof SettingsDiagnosticsRouteImport
+      parentRoute: typeof SettingsRoute
+    }
     '/settings/download': {
       id: '/settings/download'
       path: '/download'
@@ -367,6 +406,7 @@ declare module '@tanstack/react-router' {
 
 interface SettingsRouteChildren {
   SettingsDataRoute: typeof SettingsDataRoute
+  SettingsDiagnosticsRoute: typeof SettingsDiagnosticsRoute
   SettingsDownloadRoute: typeof SettingsDownloadRoute
   SettingsJavdbRoute: typeof SettingsJavdbRoute
   SettingsMetadataRoute: typeof SettingsMetadataRoute
@@ -378,6 +418,7 @@ interface SettingsRouteChildren {
 
 const SettingsRouteChildren: SettingsRouteChildren = {
   SettingsDataRoute: SettingsDataRoute,
+  SettingsDiagnosticsRoute: SettingsDiagnosticsRoute,
   SettingsDownloadRoute: SettingsDownloadRoute,
   SettingsJavdbRoute: SettingsJavdbRoute,
   SettingsMetadataRoute: SettingsMetadataRoute,
@@ -395,6 +436,7 @@ const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
   DiscoverRoute: DiscoverRoute,
   HistoryRoute: HistoryRoute,
+  LoginRoute: LoginRoute,
   MoviesRoute: MoviesRoute,
   SearchRoute: SearchRoute,
   SettingsRoute: SettingsRouteWithChildren,
