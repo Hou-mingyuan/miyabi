@@ -145,6 +145,9 @@ func (s *Service) mergeProfiles(ctx context.Context, canonical, merged int) erro
 	if err := s.copyProfileImages(ctx, tx, merged, canonical); err != nil {
 		return err
 	}
+	if err := mergeProfileFilms(ctx, tx, canonical, merged); err != nil {
+		return err
+	}
 	have, err := tx.ActorAlias.Query().Where(actoralias.HasActorWith(actorprofile.ID(canonical))).Select(actoralias.FieldNormalized).Strings(ctx)
 	if err != nil {
 		return err
@@ -332,6 +335,9 @@ func (s *Service) fillProfileFrom(ctx context.Context, tx *ent.Tx, pid int, from
 	}
 	if empty(cur.Avatar) && !empty(from.Avatar) {
 		update.SetAvatar(*from.Avatar)
+	}
+	if cur.FilmographySyncedAt == nil && from.FilmographySyncedAt != nil {
+		update.SetFilmographySyncedAt(*from.FilmographySyncedAt)
 	}
 	return update.Exec(ctx)
 }
@@ -784,7 +790,7 @@ func (s *Service) clearAndRelinkActors(ctx context.Context, batchSize int) error
 	// those rows now that every trusted group has written its aliases.
 	providers := slices.Sorted(maps.Keys(translationOnlyProviders))
 	castRows, err := tx.Actor.Query().
-		Where(actor.ProviderIn(providers...)).
+		Where(actor.ProviderIn(providers...), actor.GenderNEQ(actor.GenderMale)).
 		WithProfile(func(q *ent.ActorProfileQuery) { q.Select(actorprofile.FieldID) }).
 		All(ctx)
 	if err != nil {

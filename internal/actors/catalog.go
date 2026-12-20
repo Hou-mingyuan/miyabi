@@ -59,9 +59,9 @@ func (s *Service) Catalog(ctx context.Context, filter CatalogFilter) (Page, erro
 	if err != nil {
 		return Page{}, err
 	}
-	actorWithMovies := actor.HasMovies()
+	actorWithMovies := actor.And(actor.GenderNEQ(actor.GenderMale), actor.HasMovies())
 	if scope != nil {
-		actorWithMovies = actor.HasMoviesWith(scope)
+		actorWithMovies = actor.And(actor.GenderNEQ(actor.GenderMale), actor.HasMoviesWith(scope))
 	}
 	where := []predicate.ActorProfile{actorprofile.HasSourcesWith(actorWithMovies)}
 	if q := domain.NormalizeActorName(filter.Query); q != "" {
@@ -261,6 +261,7 @@ func (s *Service) followingActorIDs(ctx context.Context) ([]int, error) {
 }
 
 func withOrderedSources(q *ent.ActorQuery) {
+	q.Where(actor.GenderNEQ(actor.GenderMale))
 	q.Order(ent.Asc(actor.FieldProvider), ent.Asc(actor.FieldSourceID))
 }
 
@@ -275,6 +276,9 @@ func summaryOf(p *ent.ActorProfile, movieCount int) Summary {
 		Sources:    make([]Source, 0, len(p.Edges.Sources)),
 	}
 	for _, r := range p.Edges.Sources {
+		if retiredActorSourceProviders[r.Provider] {
+			continue
+		}
 		summary.Sources = append(summary.Sources, Source{Provider: r.Provider, SourceID: r.SourceID, Name: r.Name, Avatar: deref(r.Avatar)})
 	}
 	return summary
@@ -287,7 +291,7 @@ func (s *Service) movieCounts(ctx context.Context, pids []int, scope predicate.M
 	if len(pids) == 0 {
 		return counts, nil
 	}
-	preds := []predicate.Actor{actor.HasProfileWith(actorprofile.IDIn(pids...))}
+	preds := []predicate.Actor{actor.HasProfileWith(actorprofile.IDIn(pids...)), actor.GenderNEQ(actor.GenderMale)}
 	if scope != nil {
 		preds = append(preds, actor.HasMoviesWith(scope))
 	}
@@ -349,9 +353,9 @@ func (s *Service) loadProfile(ctx context.Context, id int) (*ent.ActorProfile, e
 func (s *Service) loadProfileInScope(ctx context.Context, id int, scope predicate.Movie) (*ent.ActorProfile, error) {
 	where := []predicate.ActorProfile{actorprofile.ID(id)}
 	if scope != nil {
-		where = append(where, actorprofile.HasSourcesWith(actor.HasMoviesWith(scope)))
+		where = append(where, actorprofile.HasSourcesWith(actor.And(actor.GenderNEQ(actor.GenderMale), actor.HasMoviesWith(scope))))
 	} else {
-		where = append(where, actorprofile.HasSources())
+		where = append(where, actorprofile.HasSourcesWith(actor.GenderNEQ(actor.GenderMale)))
 	}
 	p, err := s.db.ActorProfile.Query().
 		Where(where...).
@@ -378,10 +382,13 @@ func (s *Service) profileByNames(ctx context.Context, primary string, names []st
 		return nil, ErrNotFound
 	}
 	ids, err := s.db.ActorProfile.Query().
-		Where(actorprofile.Or(
-			actorprofile.MatchKeyIn(norms...),
-			actorprofile.HasAliasesWith(actoralias.NormalizedIn(norms...)),
-		)).
+		Where(
+			actorprofile.Or(
+				actorprofile.MatchKeyIn(norms...),
+				actorprofile.HasAliasesWith(actoralias.NormalizedIn(norms...)),
+			),
+			actorprofile.HasSourcesWith(actor.GenderNEQ(actor.GenderMale)),
+		).
 		Order(ent.Asc(actorprofile.FieldID)).
 		Limit(1).
 		IDs(ctx)
@@ -408,7 +415,7 @@ func (s *Service) detailCounts(ctx context.Context, id int, scope predicate.Movi
 	if !exists {
 		return 0, 0, ErrNotFound
 	}
-	preds := []predicate.Movie{movie.HasActorsWith(actor.HasProfileWith(actorprofile.IDEQ(id)))}
+	preds := []predicate.Movie{movie.HasActorsWith(actor.And(actor.HasProfileWith(actorprofile.IDEQ(id)), actor.GenderNEQ(actor.GenderMale)))}
 	if scope != nil {
 		preds = append(preds, scope)
 	}
@@ -417,12 +424,29 @@ func (s *Service) detailCounts(ctx context.Context, id int, scope predicate.Movi
 		return 0, 0, err
 	}
 	images, err = s.db.ActorImage.Query().
-		Where(actorimage.HasActorWith(actorprofile.IDEQ(id)), actorimage.RoleEQ("gallery")).
+		Where(
+			actorimage.HasActorWith(actorprofile.IDEQ(id)),
+			actorimage.RoleEQ("gallery"),
+			actorimage.ProviderNotIn("av-league", "avwikidb"),
+		).
 		Count(ctx)
 	if err != nil {
 		return 0, 0, err
 	}
 	return movies, images, nil
+}
+
+// retiredActorSourceProviders lists removed sources whose legacy data must not
+// surface on the actor page.
+var retiredActorSourceProviders = map[string]bool{
+	"av-league": true,
+	"avwikidb":  true,
+}
+
+func isRetiredActorSource(provider, rawURL string) bool {
+	return retiredActorSourceProviders[provider] ||
+		strings.Contains(rawURL, "av-league.com") ||
+		strings.Contains(rawURL, "avwikidb.com")
 }
 
 // Detail returns one canonical actor with aliases, images and biography from
@@ -468,6 +492,10 @@ func (s *Service) Detail(ctx context.Context, id int) (Detail, error) {
 		// JSON must carry an array even when the only alias was the display name.
 		aliasNames = []string{}
 	}
+	sourceURL := deref(p.SourceURL)
+	if isRetiredActorSource("", sourceURL) {
+		sourceURL = ""
+	}
 	return Detail{
 		Summary:      summaryOf(p, movies),
 		Names:        names,
@@ -483,8 +511,8 @@ func (s *Service) Detail(ctx context.Context, id int) (Detail, error) {
 		Hobby:        deref(p.Hobby),
 		Skill:        deref(p.Skill),
 		DebutDate:    deref(p.DebutDate),
-		SourceURL:    deref(p.SourceURL),
-		Enriching:    p.EnrichedAt == nil && s.enrichmentAvailable(ctx),
+		SourceURL:    sourceURL,
+		Enriching:    s.profileEnriching(ctx, p),
 		SourceLinks:  s.sourceLinks(p),
 	}, nil
 }
@@ -497,14 +525,14 @@ func (s *Service) sourceLinks(p *ent.ActorProfile) []SourceLink {
 	seen := make(map[string]bool, len(p.SourceUrls))
 	for _, provider := range s.providers {
 		name := provider.Name()
-		if url := p.SourceUrls[name]; url != "" {
+		if url := p.SourceUrls[name]; url != "" && !isRetiredActorSource(name, url) {
 			links = append(links, SourceLink{Provider: name, URL: url})
 			seen[name] = true
 		}
 	}
 	rest := make([]string, 0, len(p.SourceUrls))
 	for name, url := range p.SourceUrls {
-		if !seen[name] && url != "" {
+		if !seen[name] && url != "" && !isRetiredActorSource(name, url) {
 			rest = append(rest, name)
 		}
 	}
@@ -512,7 +540,7 @@ func (s *Service) sourceLinks(p *ent.ActorProfile) []SourceLink {
 	for _, name := range rest {
 		links = append(links, SourceLink{Provider: name, URL: p.SourceUrls[name]})
 	}
-	if len(links) == 0 && p.SourceURL != nil && *p.SourceURL != "" {
+	if len(links) == 0 && p.SourceURL != nil && *p.SourceURL != "" && !isRetiredActorSource("", *p.SourceURL) {
 		links = append(links, SourceLink{Provider: inferSourceProvider(*p.SourceURL), URL: *p.SourceURL})
 	}
 	return links
@@ -520,8 +548,8 @@ func (s *Service) sourceLinks(p *ent.ActorProfile) []SourceLink {
 
 func inferSourceProvider(rawURL string) string {
 	switch {
-	case strings.Contains(rawURL, "av-league.com"):
-		return "av-league"
+	case strings.Contains(rawURL, "avactress.net"):
+		return "avactress"
 	case strings.Contains(rawURL, "minnano-av.com"):
 		return "minnano-av"
 	}
@@ -542,8 +570,8 @@ type Identity struct {
 // the database only.
 func (s *Service) Identity(ctx context.Context, id int) (Identity, error) {
 	p, err := s.db.ActorProfile.Query().
-		Where(actorprofile.ID(id), actorprofile.HasSources()).
-		WithSources().WithAliases().Only(ctx)
+		Where(actorprofile.ID(id), actorprofile.HasSourcesWith(actor.GenderNEQ(actor.GenderMale))).
+		WithSources(withOrderedSources).WithAliases().Only(ctx)
 	if ent.IsNotFound(err) {
 		return Identity{}, ErrNotFound
 	}
