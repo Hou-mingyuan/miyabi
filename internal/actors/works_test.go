@@ -219,6 +219,42 @@ func TestWorksPaginatesMergedLibraryFirstEightPerPage(t *testing.T) {
 	}
 }
 
+func TestWorksFiltersByLibraryMembership(t *testing.T) {
+	ctx := t.Context()
+	db := openDB(t)
+	actorID, pid := testWorksProfile(t, db)
+	actor := db.Actor.GetX(ctx, actorID)
+	db.Movie.Create().SetCode("TST-010").SetTitle("Library Ten").AddActors(actor).SaveX(ctx)
+
+	provider := &fakeWorksProvider{name: "avactress", works: []Work{
+		{Code: "TST-001", Title: "One"},
+		{Code: "TST-010", Title: "External Ten"},
+		{Code: "TST-002", Title: "Two"},
+	}}
+	svc := New(db, nil, "", nil, provider)
+	svc.background = func(fn func()) { fn() }
+	enableWorksSources(t, svc, true, false)
+
+	inLibrary, err := svc.WorksFiltered(ctx, pid, 1, 8, WorksFilterInLibrary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inLibrary.Total != 1 || inLibrary.InLibraryTotal != 1 || inLibrary.NotInLibraryTotal != 2 || len(inLibrary.Works) != 1 || inLibrary.Works[0].Code != "TST-010" || !inLibrary.Works[0].InLibrary {
+		t.Fatalf("in-library works = %+v", inLibrary)
+	}
+	notInLibrary, err := svc.WorksFiltered(ctx, pid, 1, 8, WorksFilterNotInLibrary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if notInLibrary.Total != 2 || notInLibrary.InLibraryTotal != 1 || notInLibrary.NotInLibraryTotal != 2 || len(notInLibrary.Works) != 2 || notInLibrary.Works[0].Code != "TST-001" || notInLibrary.Works[1].Code != "TST-002" {
+		t.Fatalf("not-in-library works = %+v", notInLibrary)
+	}
+	all, err := svc.Works(ctx, pid, 1, 8)
+	if err != nil || all.Total != 3 || all.InLibraryTotal != 1 || all.NotInLibraryTotal != 2 {
+		t.Fatalf("all works = %+v, err=%v", all, err)
+	}
+}
+
 func TestWorksAmateurFallsBackToLibrary(t *testing.T) {
 	ctx := t.Context()
 	db := openDB(t)
@@ -312,6 +348,172 @@ func TestWorksRefreshesStaleFilmography(t *testing.T) {
 	}
 	if n := db.ActorFilm.Query().CountX(ctx); n != 2 {
 		t.Fatalf("refreshed rows = %d, want 2", n)
+	}
+}
+
+func TestFilmographyRefreshesForFollowWhenSyncedBeforeSince(t *testing.T) {
+	ctx := t.Context()
+	db := openDB(t)
+	_, pid := testWorksProfile(t, db)
+	provider := &fakeWorksProvider{name: "avactress", works: []Work{{Code: "TST-001", Title: "One"}}}
+	svc := New(db, nil, "", nil, provider)
+	svc.background = func(fn func()) { fn() }
+	enableWorksSources(t, svc, true, false)
+
+	works, err := svc.Filmography(ctx, pid, "", time.Time{})
+	if err != nil || len(works) != 1 || provider.calls != 1 {
+		t.Fatalf("initial filmography = %+v calls=%d err=%v", works, provider.calls, err)
+	}
+	synced := *db.ActorProfile.GetX(ctx, pid).FilmographySyncedAt
+	// A filmography synced after the caller's watermark is served without refetching.
+	works, err = svc.Filmography(ctx, pid, "", synced.Add(-time.Minute))
+	if err != nil || len(works) != 1 || provider.calls != 1 {
+		t.Fatalf("fresh filmography = %+v calls=%d err=%v", works, provider.calls, err)
+	}
+	// A check whose watermark is at or after the last sync refreshes it.
+	provider.works = []Work{{Code: "TST-002", Title: "Two"}, {Code: "TST-001", Title: "One"}}
+	works, err = svc.Filmography(ctx, pid, "", synced)
+	if err != nil || len(works) != 2 || provider.calls != 2 {
+		t.Fatalf("refreshed filmography = %+v calls=%d err=%v", works, provider.calls, err)
+	}
+	// A zero watermark only refreshes after the regular TTL.
+	works, err = svc.Filmography(ctx, pid, "", time.Time{})
+	if err != nil || len(works) != 2 || provider.calls != 2 {
+		t.Fatalf("cached filmography = %+v calls=%d err=%v", works, provider.calls, err)
+	}
+	db.ActorProfile.UpdateOneID(pid).
+		SetFilmographySyncedAt(time.Now().Add(-filmographySyncTTL - time.Minute)).ExecX(ctx)
+	provider.works = append(provider.works, Work{Code: "TST-003", Title: "Three"})
+	if works, err = svc.Filmography(ctx, pid, "", time.Time{}); err != nil || len(works) != 3 || provider.calls != 3 {
+		t.Fatalf("expired filmography = %+v calls=%d err=%v", works, provider.calls, err)
+	}
+}
+
+func TestFilmographyUsesFANZAHintWhenProfileHasNoID(t *testing.T) {
+	ctx := t.Context()
+	db := openDB(t)
+	profile := db.ActorProfile.Create().SetMatchKey("某人").SetName("某人").SaveX(ctx)
+	db.Actor.Create().SetProvider("avactress").SetSourceID("123").SetName("某人").SetProfileID(profile.ID).SaveX(ctx)
+	provider := &fakeWorksProvider{name: "avactress", works: []Work{{Code: "TST-001"}}}
+	svc := New(db, nil, "", nil, provider)
+	svc.background = func(fn func()) { fn() }
+	enableWorksSources(t, svc, true, false)
+
+	if works, err := svc.Filmography(ctx, profile.ID, "999888", time.Time{}); err != nil || len(works) != 1 {
+		t.Fatalf("filmography = %+v err=%v", works, err)
+	}
+	if provider.req.FanzaID != "999888" {
+		t.Fatalf("works request = %+v, want FANZA hint", provider.req)
+	}
+}
+
+func TestFilmographySurfacesRefreshFailure(t *testing.T) {
+	ctx := t.Context()
+	db := openDB(t)
+	_, pid := testWorksProfile(t, db)
+	provider := &fakeWorksProvider{name: "avactress", err: errors.New("upstream 403")}
+	svc := New(db, nil, "", nil, provider)
+	svc.background = func(fn func()) { fn() }
+	enableWorksSources(t, svc, true, false)
+
+	if _, err := svc.Filmography(ctx, pid, "", time.Time{}); err == nil {
+		t.Fatal("a failed filmography refresh must surface")
+	}
+	if provider.calls != 1 {
+		t.Fatalf("provider calls = %d, want 1", provider.calls)
+	}
+}
+
+func TestFilmographyFailsWithoutUsableProvider(t *testing.T) {
+	ctx := t.Context()
+	db := openDB(t)
+	_, pid := testWorksProfile(t, db)
+
+	disabled := &fakeWorksProvider{name: "avactress", works: []Work{{Code: "TST-001"}}}
+	svc := New(db, nil, "", nil, disabled)
+	svc.background = func(fn func()) { fn() }
+	enableWorksSources(t, svc, false, false)
+	if _, err := svc.Filmography(ctx, pid, "", time.Time{}); err == nil {
+		t.Fatal("a disabled works provider must surface an error")
+	}
+	if disabled.calls != 0 {
+		t.Fatalf("disabled provider calls = %d, want 0", disabled.calls)
+	}
+
+	missing := &fakeWorksProvider{name: "avactress", notFound: true}
+	svc = New(db, nil, "", nil, missing)
+	svc.background = func(fn func()) { fn() }
+	enableWorksSources(t, svc, true, false)
+	if _, err := svc.Filmography(ctx, pid, "", time.Time{}); !errors.Is(err, ErrProviderNotFound) {
+		t.Fatalf("missed provider err = %v, want ErrProviderNotFound", err)
+	}
+	if missing.calls != 1 {
+		t.Fatalf("missing provider calls = %d, want 1", missing.calls)
+	}
+	if db.ActorProfile.GetX(ctx, pid).FilmographySyncedAt == nil {
+		t.Fatal("a definitive miss must settle the filmography timestamp")
+	}
+	if _, err := svc.Filmography(ctx, pid, "", time.Time{}); !errors.Is(err, ErrProviderNotFound) {
+		t.Fatalf("retried settled miss err = %v, want ErrProviderNotFound", err)
+	}
+	if missing.calls != 2 {
+		t.Fatalf("retried missing provider calls = %d, want 2", missing.calls)
+	}
+	if works, err := svc.Works(ctx, pid, 1, 8); err != nil || len(works.Works) != 0 || missing.calls != 2 {
+		t.Fatalf("settled works = %+v calls=%d err=%v", works, missing.calls, err)
+	}
+}
+
+func TestFollowProfileIDResolvesProfileAndLegacySourceID(t *testing.T) {
+	ctx := t.Context()
+	db := openDB(t)
+	first := db.ActorProfile.Create().SetMatchKey("甲").SetName("甲").SaveX(ctx)
+	second := db.ActorProfile.Create().SetMatchKey("乙").SetName("乙").SaveX(ctx)
+	db.Actor.Create().SetProvider("avactress").SetSourceID("1044864").SetName("乙").SetProfileID(second.ID).SaveX(ctx)
+	svc := New(db, nil, "", nil)
+
+	if id, err := svc.FollowProfileID(ctx, fmt.Sprint(second.ID), ""); err != nil || id != second.ID {
+		t.Fatalf("profile key resolved %d, %v; want %d", id, err, second.ID)
+	}
+	if id, err := svc.FollowProfileID(ctx, "legacy-fanza-key", "1044864"); err != nil || id != second.ID {
+		t.Fatalf("legacy target resolved %d, %v; want %d", id, err, second.ID)
+	}
+	// A legacy numeric provider id that collides with another profile id must
+	// still resolve through the FANZA source id.
+	if id, err := svc.FollowProfileID(ctx, fmt.Sprint(first.ID), "1044864"); err != nil || id != second.ID {
+		t.Fatalf("colliding legacy target resolved %d, %v; want %d", id, err, second.ID)
+	}
+	if _, err := svc.FollowProfileID(ctx, "missing", "999"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing follow err = %v, want ErrNotFound", err)
+	}
+}
+
+func TestFilmographyWaitsForQueuedBackgroundSync(t *testing.T) {
+	ctx := t.Context()
+	db := openDB(t)
+	_, pid := testWorksProfile(t, db)
+	provider := &fakeWorksProvider{name: "avactress", works: []Work{{Code: "TST-001", Title: "One"}}}
+	svc := New(db, nil, "", nil, provider)
+	queued := make(chan func(), 1)
+	svc.background = func(fn func()) { queued <- fn }
+	enableWorksSources(t, svc, true, false)
+
+	if _, err := svc.Works(ctx, pid, 1, 8); err != nil {
+		t.Fatal(err)
+	}
+	type result struct {
+		works []Work
+		err   error
+	}
+	done := make(chan result, 1)
+	go func() {
+		works, err := svc.Filmography(ctx, pid, "", time.Time{})
+		done <- result{works, err}
+	}()
+	(<-queued)()
+	got := <-done
+	if got.err != nil || len(got.works) != 1 || provider.calls != 1 {
+		t.Fatalf("waited filmography = %+v calls=%d err=%v", got.works, provider.calls, got.err)
 	}
 }
 

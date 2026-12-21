@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -40,12 +41,27 @@ const (
 	filmographySyncConcurrency = 2
 )
 
+// WorksFilter narrows a filmography page by library membership.
+type WorksFilter string
+
+const (
+	WorksFilterAll          WorksFilter = ""
+	WorksFilterInLibrary    WorksFilter = "in_library"
+	WorksFilterNotInLibrary WorksFilter = "not_in_library"
+)
+
 // Works returns one page of the actor's filmography. External works are read
 // from the persisted filmography, merged with visible library movies, and
 // sorted with in-library works first. A missing or stale filmography starts a
 // background sync while the current persisted or library fallback data is
 // served immediately.
 func (s *Service) Works(ctx context.Context, id, page, limit int) (WorksPage, error) {
+	return s.WorksFiltered(ctx, id, page, limit, WorksFilterAll)
+}
+
+// WorksFiltered is Works narrowed by library membership while still reporting
+// the unfiltered in-library and out-of-library counts.
+func (s *Service) WorksFiltered(ctx context.Context, id, page, limit int, filter WorksFilter) (WorksPage, error) {
 	if page < 1 {
 		page = 1
 	}
@@ -69,13 +85,13 @@ func (s *Service) Works(ctx context.Context, id, page, limit int) (WorksPage, er
 	if err != nil {
 		return WorksPage{}, err
 	}
-	return s.worksForProfile(ctx, p, scope, page, limit, false)
+	return s.worksForProfile(ctx, p, scope, page, limit, filter, false)
 }
 
 // worksForProfile serves persisted external works merged with library works.
 // If a concurrent profile merge removes p mid-request, it retries once with
 // the surviving profile just like Detail does.
-func (s *Service) worksForProfile(ctx context.Context, p *ent.ActorProfile, scope predicate.Movie, page, limit int, retried bool) (WorksPage, error) {
+func (s *Service) worksForProfile(ctx context.Context, p *ent.ActorProfile, scope predicate.Movie, page, limit int, filter WorksFilter, retried bool) (WorksPage, error) {
 	req := worksRequestFor(p)
 	if s.filmographyNeedsSync(p) && s.hasEnabledWorksProvider(ctx) {
 		s.startFilmographySync(p.ID, req)
@@ -96,13 +112,29 @@ func (s *Service) worksForProfile(ctx context.Context, p *ent.ActorProfile, scop
 	}
 	if !exists && !retried {
 		if survivor, resolveErr := s.profileByNames(ctx, p.Name, sourceNames(p)); resolveErr == nil {
-			return s.worksForProfile(ctx, survivor, scope, page, limit, true)
+			return s.worksForProfile(ctx, survivor, scope, page, limit, filter, true)
 		}
 	}
 	if provider == "" && len(library) > 0 {
 		provider = "library"
 	}
 	merged := mergeFilmography(external, library)
+	inLibraryTotal := 0
+	for _, work := range merged {
+		if work.InLibrary {
+			inLibraryTotal++
+		}
+	}
+	notInLibraryTotal := len(merged) - inLibraryTotal
+	if filter == WorksFilterInLibrary || filter == WorksFilterNotInLibrary {
+		filtered := make([]Work, 0, len(merged))
+		for _, work := range merged {
+			if work.InLibrary == (filter == WorksFilterInLibrary) {
+				filtered = append(filtered, work)
+			}
+		}
+		merged = filtered
+	}
 	total := len(merged)
 	start := (page - 1) * limit
 	works := []Work{}
@@ -111,12 +143,14 @@ func (s *Service) worksForProfile(ctx context.Context, p *ent.ActorProfile, scop
 		works = append(works, merged[start:end]...)
 	}
 	return WorksPage{
-		Works:    works,
-		Total:    total,
-		Page:     page,
-		Limit:    limit,
-		Provider: provider,
-		Syncing:  syncing,
+		Works:             works,
+		Total:             total,
+		InLibraryTotal:    inLibraryTotal,
+		NotInLibraryTotal: notInLibraryTotal,
+		Page:              page,
+		Limit:             limit,
+		Provider:          provider,
+		Syncing:           syncing,
 	}, nil
 }
 
@@ -139,10 +173,18 @@ func (s *Service) hasEnabledWorksProvider(ctx context.Context) bool {
 	return false
 }
 
+// filmographyJob tracks one per-profile filmography sync so concurrent callers
+// can wait for its result instead of starting a duplicate run.
+type filmographyJob struct {
+	done chan struct{}
+	err  error
+}
+
 func (s *Service) filmographySyncing(pid int) bool {
 	s.filmSyncMu.Lock()
 	defer s.filmSyncMu.Unlock()
-	return s.filmSyncInFlight[pid]
+	_, ok := s.filmSyncInFlight[pid]
+	return ok
 }
 
 // startFilmographySync starts one background full-filmography sync for pid and
@@ -150,7 +192,7 @@ func (s *Service) filmographySyncing(pid int) bool {
 func (s *Service) startFilmographySync(pid int, req WorksRequest) bool {
 	s.filmSyncMu.Lock()
 	if s.filmSyncInFlight == nil {
-		s.filmSyncInFlight = make(map[int]bool)
+		s.filmSyncInFlight = make(map[int]*filmographyJob)
 	}
 	if s.filmSyncRetry == nil {
 		s.filmSyncRetry = make(map[int]time.Time)
@@ -158,7 +200,7 @@ func (s *Service) startFilmographySync(pid int, req WorksRequest) bool {
 	if s.filmSyncSlots == nil {
 		s.filmSyncSlots = make(chan struct{}, filmographySyncConcurrency)
 	}
-	if s.filmSyncInFlight[pid] {
+	if _, ok := s.filmSyncInFlight[pid]; ok {
 		s.filmSyncMu.Unlock()
 		return true
 	}
@@ -168,7 +210,8 @@ func (s *Service) startFilmographySync(pid int, req WorksRequest) bool {
 		s.filmSyncMu.Unlock()
 		return false
 	}
-	s.filmSyncInFlight[pid] = true
+	job := &filmographyJob{done: make(chan struct{})}
+	s.filmSyncInFlight[pid] = job
 	run := s.background
 	s.filmSyncMu.Unlock()
 
@@ -176,35 +219,211 @@ func (s *Service) startFilmographySync(pid int, req WorksRequest) bool {
 		run = func(fn func()) { go fn() }
 	}
 	run(func() {
-		defer func() {
-			<-s.filmSyncSlots
-			s.filmSyncMu.Lock()
-			delete(s.filmSyncInFlight, pid)
-			s.filmSyncMu.Unlock()
-		}()
 		ctx, cancel := context.WithTimeout(context.Background(), filmographySyncTimeout)
 		defer cancel()
-		if err := s.syncFilmography(ctx, pid, req); err != nil {
+		err := s.syncFilmography(ctx, pid, req)
+		if err != nil && !errors.Is(err, ErrProviderNotFound) {
 			slog.WarnContext(ctx, "sync actor filmography failed", "profile", pid, "error", err)
-			s.filmSyncMu.Lock()
-			if s.filmSyncRetry == nil {
-				s.filmSyncRetry = make(map[int]time.Time)
-			}
-			s.filmSyncRetry[pid] = time.Now().Add(filmographySyncRetryDelay)
-			s.filmSyncMu.Unlock()
-			return
 		}
-		s.filmSyncMu.Lock()
-		delete(s.filmSyncRetry, pid)
-		s.filmSyncMu.Unlock()
+		s.finishFilmographyJob(pid, job, err)
 	})
 	return true
+}
+
+// finishFilmographyJob records the sync outcome for waiters, clears the
+// in-flight entry and releases the concurrency slot the caller acquired.
+func (s *Service) finishFilmographyJob(pid int, job *filmographyJob, err error) {
+	s.filmSyncMu.Lock()
+	if err != nil && !errors.Is(err, ErrProviderNotFound) {
+		if s.filmSyncRetry == nil {
+			s.filmSyncRetry = make(map[int]time.Time)
+		}
+		s.filmSyncRetry[pid] = time.Now().Add(filmographySyncRetryDelay)
+	} else {
+		delete(s.filmSyncRetry, pid)
+	}
+	job.err = err
+	delete(s.filmSyncInFlight, pid)
+	close(job.done)
+	s.filmSyncMu.Unlock()
+	<-s.filmSyncSlots
+}
+
+func waitFilmographyJob(ctx context.Context, job *filmographyJob) error {
+	select {
+	case <-job.done:
+		return job.err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// syncFilmographyNow refreshes one profile synchronously using a concurrency
+// slot. An in-flight sync for the same profile is awaited instead of started
+// twice.
+func (s *Service) syncFilmographyNow(ctx context.Context, pid int, req WorksRequest) error {
+	s.filmSyncMu.Lock()
+	if s.filmSyncInFlight == nil {
+		s.filmSyncInFlight = make(map[int]*filmographyJob)
+	}
+	if s.filmSyncSlots == nil {
+		s.filmSyncSlots = make(chan struct{}, filmographySyncConcurrency)
+	}
+	if job, ok := s.filmSyncInFlight[pid]; ok {
+		s.filmSyncMu.Unlock()
+		return waitFilmographyJob(ctx, job)
+	}
+	s.filmSyncMu.Unlock()
+
+	select {
+	case s.filmSyncSlots <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+
+	s.filmSyncMu.Lock()
+	if job, ok := s.filmSyncInFlight[pid]; ok {
+		s.filmSyncMu.Unlock()
+		<-s.filmSyncSlots
+		return waitFilmographyJob(ctx, job)
+	}
+	job := &filmographyJob{done: make(chan struct{})}
+	s.filmSyncInFlight[pid] = job
+	s.filmSyncMu.Unlock()
+
+	syncCtx, cancel := context.WithTimeout(ctx, filmographySyncTimeout)
+	err := s.syncFilmography(syncCtx, pid, req)
+	cancel()
+	if err != nil && !errors.Is(err, ErrProviderNotFound) {
+		slog.WarnContext(ctx, "sync actor filmography failed", "profile", pid, "error", err)
+	}
+	s.finishFilmographyJob(pid, job, err)
+	return err
+}
+
+// FollowProfileID resolves an actor subscription's stored target to a canonical
+// profile id. Current follows store the profile id; legacy rows may store a
+// provider actor id with the FANZA id alongside. FANZA source ids are tried
+// first so a legacy numeric provider id cannot be mistaken for a profile id,
+// and the stored key is tried as a source id only after the profile id check
+// fails.
+func (s *Service) FollowProfileID(ctx context.Context, key, fanzaID string) (int, error) {
+	findBySource := func(sourceID string, providers ...string) (int, error) {
+		sources := []predicate.Actor{
+			actor.GenderNEQ(actor.GenderMale),
+			actor.SourceIDEQ(sourceID),
+		}
+		if len(providers) > 0 {
+			sources = append(sources, actor.ProviderIn(providers...))
+		}
+		ids, err := s.db.ActorProfile.Query().
+			Where(actorprofile.HasSourcesWith(actor.And(sources...))).
+			Order(ent.Asc(actorprofile.FieldID)).
+			Limit(1).
+			IDs(ctx)
+		if err != nil {
+			return 0, err
+		}
+		if len(ids) == 0 {
+			return 0, ErrNotFound
+		}
+		return ids[0], nil
+	}
+	if fanzaID != "" {
+		id, err := findBySource(fanzaID, "fanza", "avactress", "r18dev")
+		if err == nil {
+			return id, nil
+		}
+		if !errors.Is(err, ErrNotFound) {
+			return 0, err
+		}
+	}
+	if id, err := strconv.Atoi(key); err == nil && id > 0 {
+		exists, err := s.db.ActorProfile.Query().Where(actorprofile.IDEQ(id)).Exist(ctx)
+		if err != nil {
+			return 0, err
+		}
+		if exists {
+			return id, nil
+		}
+	}
+	if key != "" && key != fanzaID {
+		id, err := findBySource(key)
+		if err == nil {
+			return id, nil
+		}
+		if !errors.Is(err, ErrNotFound) {
+			return 0, err
+		}
+	}
+	return 0, ErrNotFound
+}
+
+// Filmography returns the actor's persisted external filmography without
+// merging library movies. When it has never synced, or was last synced at or
+// before since, it is refreshed first; a zero since refreshes once the regular
+// TTL expires or when no works are persisted, so a settled definitive miss is
+// retried instead of treated as an empty listing. fanzaID is a fallback source
+// id for profiles that do not carry one. Followed-actor checks and backfill use
+// this shared filmography instead of fetching the FANZA works list a second
+// time.
+func (s *Service) Filmography(ctx context.Context, id int, fanzaID string, since time.Time) ([]Work, error) {
+	p, err := s.db.ActorProfile.Query().
+		Where(actorprofile.ID(id), actorprofile.HasSourcesWith(actor.GenderNEQ(actor.GenderMale))).
+		WithSources(withOrderedSources).
+		WithAliases().
+		Only(ctx)
+	if ent.IsNotFound(err) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	needsSync := false
+	switch {
+	case p.FilmographySyncedAt == nil:
+		needsSync = true
+	case !since.IsZero():
+		needsSync = !p.FilmographySyncedAt.After(since)
+	default:
+		needsSync = time.Since(*p.FilmographySyncedAt) >= filmographySyncTTL
+	}
+	if !needsSync && since.IsZero() {
+		_, existing, err := s.persistedWorks(ctx, p.ID)
+		if err != nil {
+			return nil, err
+		}
+		needsSync = len(existing) == 0
+	}
+	if needsSync {
+		if !s.hasEnabledWorksProvider(ctx) {
+			return nil, fmt.Errorf("no enabled actor works provider")
+		}
+		req := worksRequestFor(p)
+		if req.FanzaID == "" && isNumericID(fanzaID) {
+			req.FanzaID = fanzaID
+		}
+		if err := s.syncFilmographyNow(ctx, p.ID, req); err != nil {
+			return nil, err
+		}
+		if exists, err := s.db.ActorProfile.Query().Where(actorprofile.IDEQ(p.ID)).Exist(ctx); err != nil {
+			return nil, err
+		} else if !exists {
+			return nil, ErrNotFound
+		}
+	}
+	_, works, err := s.persistedWorks(ctx, p.ID)
+	if err != nil {
+		return nil, err
+	}
+	return works, nil
 }
 
 // syncFilmography fetches the complete external filmography from the first
 // provider that knows the actor and replaces the persisted rows atomically. A
 // definitive miss persists an empty filmography so library-only actors still
-// settle without refetching every page.
+// settle without refetching every page; callers that need upstream data (the
+// follow checks and backfill) still see ErrProviderNotFound.
 func (s *Service) syncFilmography(ctx context.Context, pid int, req WorksRequest) error {
 	var lastErr error
 	for _, provider := range s.providers {
@@ -233,7 +452,10 @@ func (s *Service) syncFilmography(ctx context.Context, pid int, req WorksRequest
 		// A transient empty/challenge page must not erase persisted works.
 		return fmt.Errorf("filmography providers returned not found for profile %d with %d persisted works", pid, len(existing))
 	}
-	return s.replaceActorFilms(ctx, pid, "", nil)
+	if err := s.replaceActorFilms(ctx, pid, "", nil); err != nil {
+		return err
+	}
+	return ErrProviderNotFound
 }
 
 func fetchAllWorks(ctx context.Context, source WorksProvider, req WorksRequest) ([]Work, error) {

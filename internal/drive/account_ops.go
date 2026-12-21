@@ -4,10 +4,12 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/ppxb/miyabi/internal/domain"
 	"github.com/ppxb/miyabi/internal/pan"
+	"golang.org/x/sync/errgroup"
 )
 
 // accountStatusTTL bounds how long an account profile may be reused. The
@@ -28,7 +30,7 @@ func (d *Drive) accountSessionFor(ctx context.Context, accountID string) (*accou
 	}
 	return &accountSession{
 		drive: d, client: client, provider: record.Provider,
-		accountID: accountID, source: record.Directory.source(),
+		accountID: accountID,
 	}, nil
 }
 
@@ -83,9 +85,8 @@ func (d *Drive) loadCachedAccountStatus(ctx context.Context, accountID string, g
 		return AccountStatus{}, fmt.Errorf("get pan account: %w", err)
 	}
 	status := AccountStatus{AccountID: account.ID, Provider: session.provider, Connected: true, Account: &account}
-	if record, err := d.accountRecord(lookupCtx, accountID); err == nil && record.Directory.ID != "" && record.Directory.AccountID == account.ID {
-		directory := record.Directory.LibraryDirectory
-		status.Directory = &directory
+	if record, err := d.accountRecord(lookupCtx, accountID); err == nil && account.ID == accountID && len(record.Mounts) > 0 {
+		status.Directories = record.directories()
 	}
 	d.storeAccountStatus(accountID, status, generation)
 	return status, nil
@@ -159,6 +160,27 @@ func (d *Drive) invalidateAccountStatus(accountID string) {
 	d.statusMu.Unlock()
 }
 
+// syncCachedAccountDirectories replaces the mount list stored with a cached
+// profile. Mount changes do not affect the account identity or space usage, so
+// the cached profile stays valid and no provider Account call is needed. The
+// generation bump makes an older in-flight lookup discard its stale snapshot.
+func (d *Drive) syncCachedAccountDirectories(accountID string, mounts []mountRecord) {
+	var directories []domain.LibraryDirectory
+	if len(mounts) > 0 {
+		directories = make([]domain.LibraryDirectory, len(mounts))
+		for i, mount := range mounts {
+			directories[i] = mount.LibraryDirectory
+		}
+	}
+	d.statusMu.Lock()
+	defer d.statusMu.Unlock()
+	d.accountStatusGenerations[accountID]++
+	if entry, ok := d.accountStatuses[accountID]; ok {
+		entry.status.Directories = directories
+		d.accountStatuses[accountID] = entry
+	}
+}
+
 // FilesPageSize is the page size of a stored account's file listing.
 const FilesPageSize = 100
 
@@ -174,11 +196,108 @@ func (d *Drive) FilesFor(ctx context.Context, accountID, directoryID string, pag
 	})
 }
 
-// SelectDirectoryForAccount mounts a media directory for a stored account.
-func (d *Drive) SelectDirectoryForAccount(ctx context.Context, accountID, directoryID string) (domain.LibraryDirectory, error) {
-	session, err := d.accountSessionFor(ctx, accountID)
+// SetMountsForAccount replaces the directories mounted for an account. New
+// directories are validated upstream and published so their library scans
+// start; removed directories stop being library sources without deleting
+// indexed data. Directories that are already mounted keep their stored entry.
+func (d *Drive) SetMountsForAccount(ctx context.Context, accountID string, directoryIDs []string) ([]domain.LibraryDirectory, error) {
+	ids := make([]string, 0, len(directoryIDs))
+	seen := make(map[string]bool, len(directoryIDs))
+	for _, id := range directoryIDs {
+		id = strings.TrimSpace(id)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		ids = append(ids, id)
+	}
+	record, err := d.accountRecord(ctx, accountID)
 	if err != nil {
-		return domain.LibraryDirectory{}, err
+		return nil, err
+	}
+	if record.Provider == "" {
+		return nil, pan.ErrUnauthorized
+	}
+	existing := make(map[string]domain.LibraryDirectory, len(record.Mounts))
+	for _, mount := range record.Mounts {
+		existing[mount.ID] = mount.LibraryDirectory
+	}
+	directories := make([]domain.LibraryDirectory, len(ids))
+	var pending []int
+	for i, id := range ids {
+		if directory, ok := existing[id]; ok {
+			directories[i] = directory
+			continue
+		}
+		pending = append(pending, i)
+	}
+	if len(pending) > 0 {
+		var session *accountSession
+		if session, err = d.accountSessionFor(ctx, accountID); err != nil {
+			return nil, err
+		}
+		var group errgroup.Group
+		group.SetLimit(2)
+		for _, index := range pending {
+			group.Go(func() error {
+				directory, err := d.resolveMountedDirectory(ctx, session, ids[index])
+				if err != nil {
+					return err
+				}
+				directories[index] = directory
+				return nil
+			})
+		}
+		if err := group.Wait(); err != nil {
+			return nil, err
+		}
+	}
+	if err := rejectNestedMounts(directories); err != nil {
+		return nil, err
+	}
+	mounts := make([]mountRecord, 0, len(directories))
+	for _, directory := range directories {
+		mounts = append(mounts, mountRecord{AccountID: accountID, Provider: record.Provider, LibraryDirectory: directory})
+	}
+	if err := d.replaceAccountMounts(ctx, accountID, record.Provider, mounts); err != nil {
+		return nil, err
+	}
+	// The library queues its scan from this event; a stored mount alone is silent.
+	// The mounts above are already persisted, so a failure here is surfaced to the
+	// caller without rolling that change back.
+	for _, mount := range mounts {
+		if _, ok := existing[mount.ID]; ok {
+			continue
+		}
+		if err := d.publishMount(ctx, mount.source()); err != nil {
+			return nil, err
+		}
+	}
+	return directories, nil
+}
+
+// directoryResolver is an optional provider capability for resolving a
+// directory's name and path without listing its contents.
+type directoryResolver interface {
+	ResolveDirectory(context.Context, string, string) (pan.DirectoryInfo, error)
+}
+
+func (d *Drive) resolveMountedDirectory(ctx context.Context, session *accountSession, directoryID string) (domain.LibraryDirectory, error) {
+	if resolver, ok := session.client.(directoryResolver); ok {
+		info, err := accountWithToken(ctx, session, func(token string) (pan.DirectoryInfo, error) {
+			return resolver.ResolveDirectory(ctx, token, directoryID)
+		})
+		if err != nil {
+			return domain.LibraryDirectory{}, fmt.Errorf("get media directory: %w", err)
+		}
+		if len(info.Path) == 0 {
+			return domain.LibraryDirectory{}, domain.E(domain.KindNotFound, "目录不存在或已被移除", nil)
+		}
+		name := info.Name
+		if name == "" {
+			name = info.Path[len(info.Path)-1].Name
+		}
+		return domain.LibraryDirectory{ID: directoryID, Name: name, Path: directoryPath(info.Path)}, nil
 	}
 	files, err := accountWithToken(ctx, session, func(token string) (pan.FilePage, error) {
 		return session.client.List(ctx, token, directoryID, 0, 1)
@@ -189,27 +308,29 @@ func (d *Drive) SelectDirectoryForAccount(ctx context.Context, accountID, direct
 	if len(files.Path) == 0 {
 		return domain.LibraryDirectory{}, domain.E(domain.KindNotFound, "目录不存在或已被移除", nil)
 	}
-	directory := domain.LibraryDirectory{
+	return domain.LibraryDirectory{
 		ID:   directoryID,
 		Name: files.Path[len(files.Path)-1].Name,
 		Path: directoryPath(files.Path),
-	}
-	record := mountRecord{AccountID: accountID, Provider: session.provider, LibraryDirectory: directory}
-	if err := d.saveAccountMount(ctx, accountID, record); err != nil {
-		return domain.LibraryDirectory{}, err
-	}
-	// The library queues its scan from this event; a stored mount alone is silent.
-	// The mount above is already persisted, so a failure here is surfaced to the
-	// caller without rolling that change back.
-	if err := d.publishMount(ctx, record.source()); err != nil {
-		return domain.LibraryDirectory{}, err
-	}
-	return directory, nil
+	}, nil
 }
 
-// ClearDirectoryForAccount unmounts a stored account's media directory.
+// SelectDirectoryForAccount marks one directory as the account's only mount.
+func (d *Drive) SelectDirectoryForAccount(ctx context.Context, accountID, directoryID string) (domain.LibraryDirectory, error) {
+	if strings.TrimSpace(directoryID) == "" {
+		return domain.LibraryDirectory{}, domain.E(domain.KindInvalid, "请选择媒体目录", nil)
+	}
+	directories, err := d.SetMountsForAccount(ctx, accountID, []string{directoryID})
+	if err != nil {
+		return domain.LibraryDirectory{}, err
+	}
+	return directories[0], nil
+}
+
+// ClearDirectoryForAccount unmounts every directory of a stored account.
 func (d *Drive) ClearDirectoryForAccount(ctx context.Context, accountID string) error {
-	return d.saveAccountMount(ctx, accountID, mountRecord{AccountID: accountID})
+	_, err := d.SetMountsForAccount(ctx, accountID, nil)
+	return err
 }
 
 // DisconnectAccount removes a stored account and its mounted directory.

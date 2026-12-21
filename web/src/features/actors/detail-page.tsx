@@ -1,17 +1,18 @@
 import { Link } from '@tanstack/react-router'
 import {
+  ArrowUpRightIcon,
+  BadgeCheckIcon,
   CakeIcon,
   CalendarDaysIcon,
   CupSodaIcon,
   DropletIcon,
-  ExternalLinkIcon,
   MapPinIcon,
   PersonStandingIcon,
   RulerIcon,
   type LucideIcon
 } from 'lucide-react'
 
-import { ACTOR_WORKS_PAGE_SIZE, useActorDetail } from '@/api/actors'
+import { ACTOR_WORKS_PAGE_SIZE, useActorDetail, type ActorWorksFilter } from '@/api/actors'
 import { describeApiError } from '@/api/client'
 import { actorSourceName } from '@/api/metadata'
 import { ActorAvatar } from '@/components/actor-avatar'
@@ -47,11 +48,15 @@ function ActorStats({ actor }: { actor: ReturnType<typeof useActorDetail>['data'
 export function ActorDetailPage({
   actorKey,
   worksPage,
-  onWorksPageChange
+  worksFilter = 'all',
+  onWorksPageChange,
+  onWorksFilterChange
 }: {
   actorKey: string
   worksPage: number
+  worksFilter?: ActorWorksFilter
   onWorksPageChange: (page: number, options?: { replace?: boolean }) => void
+  onWorksFilterChange?: (filter: ActorWorksFilter) => void
 }) {
   const detail = useActorDetail(actorKey)
 
@@ -101,6 +106,17 @@ export function ActorDetailPage({
     : actor.source_url
       ? [{ provider: '', url: actor.source_url }]
       : []
+  const providers = new Set([
+    ...actor.sources.map(source => source.provider),
+    ...sourceLinks.map(link => link.provider)
+  ])
+  const visibleSources = actor.sources.slice(0, 2)
+  const extraSources = actor.sources.length - visibleSources.length
+  const profileComplete =
+    !actor.enriching &&
+    (actor.enriched ?? true) &&
+    providers.has('avactress') &&
+    providers.has('minnano-av')
 
   return (
     <AppPage>
@@ -111,6 +127,9 @@ export function ActorDetailPage({
         <div className="flex flex-col gap-2">
           <div className="flex flex-wrap items-center gap-2">
             <h1 className="text-3xl font-bold">{actor.name}</h1>
+            {profileComplete ? (
+              <BadgeCheckIcon className="size-6 text-primary" aria-label="资料已补全" />
+            ) : null}
             {actor.enriching ? <Badge variant="secondary">后台补全中</Badge> : null}
             <FollowButton actorKey={actor.key} />
           </div>
@@ -118,28 +137,25 @@ export function ActorDetailPage({
             <p className="text-sm text-muted-foreground">{actor.aliases.join(' / ')}</p>
           ) : null}
           <div className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
-            <span>库内 {actor.movie_count} 部作品</span>
-            {actor.sources.map(source => (
+            {visibleSources.map(source => (
               <Badge key={`${source.provider}:${source.source_id}`}>
                 {actorSourceName(source.provider)}
               </Badge>
             ))}
-            {sourceLinks.length ? (
-              <>
-                {sourceLinks.map(link => (
-                  <Button
-                    key={`${link.provider}:${link.url}`}
-                    variant="link"
-                    size="sm"
-                    nativeButton={false}
-                    render={<a href={link.url} target="_blank" rel="noreferrer" />}
-                  >
-                    {actorSourceName(link.provider) || '资料来源'}
-                    <ExternalLinkIcon data-icon="inline-end" />
-                  </Button>
-                ))}
-              </>
+            {extraSources > 0 ? (
+              <Badge className="tabular-nums">+{extraSources}</Badge>
             ) : null}
+            {sourceLinks.map(link => (
+              <Button
+                key={`${link.provider}:${link.url}`}
+                variant="link"
+                nativeButton={false}
+                render={<a href={link.url} target="_blank" rel="noreferrer" />}
+              >
+                {actorSourceName(link.provider) || '资料来源'}
+                <ArrowUpRightIcon data-icon="inline-end" />
+              </Button>
+            ))}
           </div>
         </div>
       </div>
@@ -152,7 +168,13 @@ export function ActorDetailPage({
         </p>
       ) : null}
 
-      <ActorWorksSection actorKey={actor.key} page={worksPage} onPageChange={onWorksPageChange} />
+      <ActorWorksSection
+        actorKey={actor.key}
+        page={worksPage}
+        filter={worksFilter}
+        onPageChange={onWorksPageChange}
+        onFilterChange={onWorksFilterChange}
+      />
     </AppPage>
   )
 }
